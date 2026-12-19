@@ -43,3 +43,5 @@
 - 가사 패널: 외국어 원문 줄 아래 한글 번역 줄 교차, 눈으로만
 - 백 버튼은 오버레이만 닫고 노래 유지, 배경재생 유지 (MediaSession 금지)
 - 주제를 잡으면 해제할 때까지 모든 선곡이 그 방향을 따름
+
+- 설치 파일(zip): https://github.com/forsys02/saebyeog-dj-radio-blueprint/raw/main/saebyeog-dj-radio-install.zip — APK처럼 파일 하나로 받아둘 수 있습니다. 실제 설치는 설치 페이지에서 프롬프트를 복사해 자기 뮤즈에 붙여넣는 방식입니다.

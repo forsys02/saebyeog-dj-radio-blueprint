@@ -65,3 +65,5 @@
 
 - 새 버전이 나오면 `MANIFEST.json` 해시가 바뀐 파일만 다시 복사하면 됩니다. 자기 DB(기록·저장곡·취향)와 설정은 건드리지 않습니다.
 - 설계도와 패키지의 최종본은 이 GitHub 저장소입니다: https://github.com/forsys02/saebyeog-dj-radio-blueprint
+
+- 설치 파일(zip): https://github.com/forsys02/saebyeog-dj-radio-blueprint/raw/main/saebyeog-dj-radio-install.zip — APK처럼 파일 하나로 받아둘 수 있습니다. 실제 설치는 설치 페이지에서 프롬프트를 복사해 자기 뮤즈에 붙여넣는 방식입니다.

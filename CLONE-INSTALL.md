@@ -72,3 +72,5 @@
 - 목소리는 뮤즈마다 다르지 않아 릴리 기본값으로 고정했습니다.
 - 개인 기록·토큰이 패키지에 없어 계정 연결이나 토큰 입력이 없습니다.
 - 설치 후 검증 항목까지 프롬프트에 들어 있어 받는 사람 뮤즈가 스스로 눌러 확인합니다.
+
+- 설치 파일(zip): https://github.com/forsys02/saebyeog-dj-radio-blueprint/raw/main/saebyeog-dj-radio-install.zip — APK처럼 파일 하나로 받아둘 수 있습니다. 실제 설치는 설치 페이지에서 프롬프트를 복사해 자기 뮤즈에 붙여넣는 방식입니다.

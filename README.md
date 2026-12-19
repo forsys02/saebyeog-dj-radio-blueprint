@@ -6,7 +6,9 @@
 
 새로 설치하는 사람이 따로 고를 옵션은 없습니다. 목소리는 뮤즈마다 다르지 않으므로 기본값 그대로 설치합니다.
 
-1. [INSTALL.md](INSTALL.md)의 설치 프롬프트를 복사합니다.
+받는 사람에게 줄 링크는 이거 하나입니다: **https://forsys02.github.io/saebyeog-dj-radio-blueprint/install.html**
+
+1. [설치 페이지](https://forsys02.github.io/saebyeog-dj-radio-blueprint/install.html)에서 설치 프롬프트를 복사합니다.
 2. 자기 뮤즈에게 붙여넣습니다.
 3. 그 뮤즈가 소스 패키지를 받아 자기 계정에 모양·기능이 똑같은 새벽 DJ 라디오를 만듭니다.
 
@@ -14,7 +16,10 @@
 
 | 파일 | 내용 |
 |---|---|
+| [install.html](https://forsys02.github.io/saebyeog-dj-radio-blueprint/install.html) | 받는 사람에게 줄 설치 페이지 (복사 버튼) |
+| [CLONE-INSTALL.md](CLONE-INSTALL.md) | 받는 사람용 설치 설계도 |
 | [INSTALL.md](INSTALL.md) | 복사용 설치 프롬프트와 패키지 설명 |
+| [source/](https://github.com/forsys02/saebyeog-dj-radio-blueprint/tree/main/source) | 소스 코드 링크 (설계도와 별도) |
 | `source-bundle.json` | 소스 36개 파일 전체를 한 파일에 담은 번들 |
 | `source/` | 같은 소스를 파일별로 펼친 폴더 |
 | `MANIFEST.json` | 파일별 바이트 수·SHA-256 해시와 기본값 |

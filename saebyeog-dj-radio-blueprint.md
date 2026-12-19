@@ -1650,6 +1650,7 @@ DJ가 정한 곡(제목+가수)을 실제 재생 가능한 소스로 해결한�
 - MCP·터널·토큰 입력이 필요 없다. 멘트 생성·목소리 합성은 설치한 사람 계정의 같은 플랫폼 기능이 채우고, 기록은 그 사람 Space 안에만 쌓인다.
 - 개인정보·토큰 제거 확인: 개인 방송 기록·채팅·저장곡·취향 메모리·토큰·비밀번호 없음. DB 파일(`app.db`)·캐시·빌드 산출물 제외, 소스 주석의 개인 앱 이름 제거. 패키지 전체 스캔에서 개인정보·비밀 패턴 0건, 번들과 `source/` 파일 해시 일치 확인.
 - 금지 규칙은 복제본에도 그대로 적용한다: 기기 음성(기계소리) 금지, MediaSession/알림바/무음 루프 재도입 금지(배경재생 유지), 공식 음원만 선곡, 가사는 눈으로만(TTS 금지).
+- 설계도와 별도로 소스 코드 링크(https://github.com/forsys02/saebyeog-dj-radio-blueprint/tree/main/source)와 받는 사람용 설치 설계도(`CLONE-INSTALL.md`), 설치 페이지(https://forsys02.github.io/saebyeog-dj-radio-blueprint/install.html)를 만들었다. 받는 사람에게는 설치 페이지 링크 하나만 주면 되고, 복사 버튼으로 프롬프트를 자기 뮤즈에 붙여넣으면 고민 없이 소스 그대로 설치된다.
 - 업데이트는 `MANIFEST.json` 해시가 바뀐 파일만 다시 복사하고, 자기 DB와 설정은 건드리지 않는다.
 - 설계도는 공식 주소 https://forsys02.github.io/saebyeog-dj-radio-blueprint/ 에 동기화한다. (로컬·공개 v42)
 

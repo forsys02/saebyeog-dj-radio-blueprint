@@ -1,0 +1,8 @@
+{
+  "description": "A personal radio broadcast space where a late-night DJ talks between songs, plays music audio-only, and chats with the listener.",
+  "entry": "client/dist/index.html",
+  "name": "새벽 DJ 라디오",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "saebyeog-dj-radio"
+}

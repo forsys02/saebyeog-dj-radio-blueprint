@@ -1,0 +1,7 @@
+CREATE TABLE saved_songs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  artist TEXT NOT NULL,
+  video_id TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);

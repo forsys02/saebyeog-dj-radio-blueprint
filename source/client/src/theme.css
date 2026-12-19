@@ -1,0 +1,179 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 11px;
+  --text-xs--line-height: 15px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-lg: 16px;
+  --text-lg--line-height: 22px;
+  --text-xl: 18px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 20px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 26px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #faf6f0;
+  --surface: #ffffff;
+  --surface-alt: #f3ece2;
+  --text: #2b2622;
+  --dim: #8a7f74;
+  --border: #e8ddd0;
+  --accent: #7c6cf0;
+  --accent-soft: #ece8fd;
+  --warm: #ff8a5c;
+  --warm-soft: #ffe9dd;
+  --on-accent: #ffffff;
+  --radius: 16px;
+  /* 버튼 깊이감 공통 토큰. 모든 버튼이 같은 그림자·하이라이트를 써서
+     어떤 버튼도 평평하게 보이지 않게 통일한다. */
+  --btn-shadow:
+    0 2px 5px rgb(75 59 184 / 0.16),
+    0 1px 2px rgb(43 38 34 / 0.14),
+    inset 0 1px 0 rgb(255 255 255 / 0.55),
+    inset 0 -1px 0 rgb(43 38 34 / 0.1),
+    inset 0 0 0 1px rgb(43 38 34 / 0.05);
+  --btn-shadow-hover:
+    0 4px 10px rgb(75 59 184 / 0.2),
+    0 2px 4px rgb(43 38 34 / 0.14),
+    inset 0 1px 0 rgb(255 255 255 / 0.55),
+    inset 0 -1px 0 rgb(43 38 34 / 0.1),
+    inset 0 0 0 1px rgb(43 38 34 / 0.05);
+  /* 선택됨(aria-pressed)·누르는 중: 안쪽 그림자로 눌려 들어간 느낌 */
+  --btn-shadow-pressed:
+    0 1px 2px rgb(43 38 34 / 0.1),
+    inset 0 2px 5px rgb(43 38 34 / 0.22),
+    inset 0 1px 2px rgb(43 38 34 / 0.16),
+    inset 0 0 0 1px rgb(43 38 34 / 0.06);
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17131f;
+    --surface: #221c30;
+    --surface-alt: #2a2338;
+    --text: #f2ede6;
+    --dim: #a79bb5;
+    --border: #372e4a;
+    --accent: #a394ff;
+    --accent-soft: #332a52;
+    --warm: #ffa07a;
+    --warm-soft: #453022;
+    --on-accent: #1c1630;
+    --btn-shadow:
+      0 2px 6px rgb(0 0 0 / 0.45),
+      0 1px 2px rgb(0 0 0 / 0.4),
+      inset 0 1px 0 rgb(255 255 255 / 0.14),
+      inset 0 -1px 0 rgb(0 0 0 / 0.35),
+      inset 0 0 0 1px rgb(255 255 255 / 0.05);
+    --btn-shadow-hover:
+      0 4px 12px rgb(0 0 0 / 0.5),
+      0 2px 4px rgb(0 0 0 / 0.4),
+      inset 0 1px 0 rgb(255 255 255 / 0.14),
+      inset 0 -1px 0 rgb(0 0 0 / 0.35),
+      inset 0 0 0 1px rgb(255 255 255 / 0.05);
+    --btn-shadow-pressed:
+      0 1px 2px rgb(0 0 0 / 0.35),
+      inset 0 2px 6px rgb(0 0 0 / 0.55),
+      inset 0 1px 2px rgb(0 0 0 / 0.45),
+      inset 0 0 0 1px rgb(255 255 255 / 0.04);
+  }
+}
+
+body {
+  font-size: 14px;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic",
+    "Apple SD Gothic Neo", sans-serif;
+}
+
+@keyframes vinyl-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.vinyl-spinning {
+  animation: vinyl-spin 6s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vinyl-spinning { animation: none; }
+}
+
+@keyframes onair-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.onair-dot {
+  animation: onair-pulse 1.6s ease-in-out infinite;
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+
+  /* 모든 버튼에 같은 깊이감을 입힌다. 개별 버튼에 shadow 유틸리티를
+     붙이는 방식은 빠지는 버튼이 생기므로 여기서 한 번에 통일한다.
+     .btn-flat은 커버 위 투명 버튼·팝업 배경처럼 보이지 않아야 하는
+     버튼만 제외한다. .btn-depth는 버튼 모양 링크(YouTube 등)용. */
+  button:not(.btn-flat),
+  .btn-depth {
+    box-shadow: var(--btn-shadow);
+    transition:
+      box-shadow 150ms ease,
+      transform 100ms ease,
+      background-color 150ms ease,
+      color 150ms ease,
+      opacity 150ms ease;
+  }
+  @media (hover: hover) {
+    button:not(.btn-flat):not(:disabled):hover,
+    .btn-depth:hover {
+      box-shadow: var(--btn-shadow-hover);
+      transform: translateY(-0.5px);
+    }
+  }
+  button:not(.btn-flat):not(:disabled):active,
+  .btn-depth:active {
+    box-shadow: var(--btn-shadow-pressed);
+    transform: translateY(1px);
+  }
+  /* 선택된 토글(목소리·장르·화면 구성·멘트 길이·재생 중)은
+     눌려 들어간 상태로 보여 켜짐이 깊이감으로도 읽힌다. */
+  button:not(.btn-flat)[aria-pressed="true"] {
+    box-shadow: var(--btn-shadow-pressed);
+    transform: translateY(1px);
+  }
+  button:not(.btn-flat):disabled {
+    transform: none;
+  }
+  button:not(.btn-flat):focus-visible,
+  .btn-depth:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button:not(.btn-flat),
+    .btn-depth {
+      transition: none;
+    }
+    button:not(.btn-flat):hover,
+    button:not(.btn-flat):active,
+    button:not(.btn-flat)[aria-pressed="true"],
+    .btn-depth:hover,
+    .btn-depth:active {
+      transform: none;
+    }
+  }
+}

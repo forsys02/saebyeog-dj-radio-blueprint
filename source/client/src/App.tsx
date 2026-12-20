@@ -113,7 +113,7 @@ interface Song {
   // 멜론 TOP100 방식: Apple Music 30초 미리듣기(폴백 채널)
   previewUrl?: string | null;
   artworkUrl?: string | null;
-  // 전곡 음원 방식: 서버가 다운로드한 전곡 음원(소리만 모드 기본 채널)
+  // 냥튜브 방식: 서버가 다운로드한 전곡 음원(소리만 모드 기본 채널)
   songAudioUrl?: string | null;
   // 서버 다운로드가 이미 실패로 끝난 곡은 다시 기다리지 않는다.
   downloadFailed?: boolean;
@@ -373,9 +373,6 @@ export function App() {
   // 늦게 따라가므로, 가사가 열려 있을 때만 실제 재생 위치
   // (audio.currentTime)를 100ms마다 직접 읽는다.
   const [lyricPos, setLyricPos] = useState(0);
-  // 곡별 수동 싱크 오프셋(초). 가사 출처 음원과 실제 음원의
-  // 인트로 길이가 다를 때 청취자가 ±0.5초씩 맞춰 저장한다.
-  const [lyricsOffset, setLyricsOffset] = useState(0);
   // 가사 흐르기 stop: 켜면 자동 스크롤(따라가기)과 현재 줄 강조를
   // 그 자리에 얼리고 직접 스크롤해 볼 수 있다. 곡 재생은 그대로다.
   // 다시 켜면(흐르기 재개) 현재 재생 위치 줄로 복귀해 따라간다.
@@ -450,6 +447,17 @@ export function App() {
   // 멘트 시작 순간 이 행으로 글자를 먼저 보여주고, 실제 기록이
   // 도착하면 같은 텍스트를 보고 걷어낸다.
   const [pendingMent, setPendingMent] = useState<Msg | null>(null);
+  // 내가 쓴 채팅의 낙관적 말풍선. 전송 즉시 피드에 먼저 붙이고,
+  // 화면에 실제로 그려진 뒤에야 PD 응답 준비를 시작한다. 서버
+  // 기록이 같은 clientRequestId로 도착하면 그쪽으로 교체된다.
+  const [optimisticChats, setOptimisticChats] = useState<Msg[]>([]);
+  // "PD가 읽고 있어요…" 표시. 내 말풍선이 페인트된 뒤에만 켠다.
+  const [pdReading, setPdReading] = useState(false);
+  // 연달아 보낸 채팅의 순차 처리 큐와 남은 개수. 각 글은 먼저
+  // 표시되고 PD 답장은 보낸 순서를 지킨다.
+  const chatQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const chatQueueCountRef = useRef(0);
+  const optimisticSeqRef = useRef(0);
   // 방송국이라 자동재생(멘트 뒤 곡 시작)과 연속재생(곡 끝나면 다음
   // 멘트+곡)은 항상 ON이다. 토글 없이 상시 동작한다.
   const [genre, setGenre] = useState<Genre>(() => {
@@ -497,10 +505,23 @@ export function App() {
   const prefetchedRef = useRef<{ segment: Segment; topic: string | null } | null>(
     null,
   );
-  // 채팅 답장 대기 중에는 다음 멘트를 준비하지 않는다. 전송 시점에
-  // 준비분을 버려도 1초 안전망이 옛 주제로 곧바로 다시 준비해,
-  // 새 주제 곡이 끝난 뒤 옛 준비 멘트가 한 번 나갔다.
+  // 채팅이 들어와 준비분을 새 맥락으로 다시 만드는 동안 남겨 두는
+  // 옛 준비분. 재생성이 곡 종료 전에 끝나면 새 준비분이 이걸
+  // 대체하고, 못 끝나면 곡 종료 전환을 늦추지 않게 이걸 쓴다.
+  const fallbackPrefetchRef = useRef<{
+    segment: Segment;
+    topic: string | null;
+  } | null>(null);
+  // PD 답장 대기 중에는 다음 멘트를 새로 준비하지 않는다. PD가
+  // 신청곡을 접수하거나 주제를 고정하면 다음 멘트가 그 방향으로
+  // 만들어져야 하는데, 답장 전에 준비를 시작하면 옛 방향 구간이
+  // 먼저 잡혀 신청곡·주제가 한 곡 뒤로 밀린다. 이미 준비된
+  // 구간은 일반 대화 답장이면 그대로 쓰고, 접수·주제 변경이면
+  // 답장 도착 시점에 버린다.
   const chatPendingRef = useRef(false);
+  // PD 접수·주제 변경 세대. 구간 생성 중에 PD가 신청곡을 접수하거나
+  // 주제를 바꾸면, 생성 중이던 옛 방향 구간을 버리고 다시 만든다.
+  const pdSeqRef = useRef(0);
   const prefetchPromiseRef = useRef<Promise<Segment | null> | null>(null);
   // 세대 토큰: 사용자 개입(다음곡/채팅/종료/목소리 변경 등)으로 버려진
   // 프리페치가 뒤늦게 도착해 방송에 끼어드는 것을 막는다.
@@ -588,6 +609,7 @@ export function App() {
   const discardPrefetch = useCallback(() => {
     prefetchGenRef.current += 1;
     prefetchedRef.current = null;
+    fallbackPrefetchRef.current = null;
     prefetchPromiseRef.current = null;
     setNextMentState("");
     setBusy((prev) => (prev.startsWith("다음 멘트 준비") ? "" : prev));
@@ -999,8 +1021,8 @@ export function App() {
       if (!broadcastingRef.current) return;
       if (phaseRef.current !== "song") return;
       if (nextPreparingRef.current) return;
-      // 채팅 답장이 주제를 바꿀 수 있어, 답장이 올 때까지는
-      // 옛 주제로 다음 멘트를 준비하지 않는다.
+      // PD 답장이 신청곡 접수·주제 변경일 수 있어, 답장이 올
+      // 때까지는 옛 방향으로 다음 멘트를 새로 준비하지 않는다.
       if (chatPendingRef.current) return;
       // 선곡 기준 복원이 끝나기 전에는 기본값으로 다음 멘트를
       // 만들지 않는다. 복원이 끝나면 안전망이 다시 시작한다.
@@ -1052,6 +1074,8 @@ export function App() {
             return null;
           }
           prefetchedRef.current = { segment, topic: topicAtStart };
+          // 새 맥락 준비분이 완성됐으니 옛 폴백은 버린다.
+          fallbackPrefetchRef.current = null;
           setNextMentState("준비 완료");
           if (segment.audioUrl) preloadMentAudio(segment.audioUrl, segment.audioBlobKey);
           // 서버 다운로드가 실패로 끝났어도 여기서 다시 시도한다.
@@ -2585,6 +2609,12 @@ export function App() {
       }
       currentSegmentRef.current = segment;
       phaseRef.current = "ment";
+      // 멘트가 시작되면 열려 있던 가사 패널을 함께 닫는다. 곡
+      // 종료·다음곡 추천·신청곡 등 어떤 경로로 멘트에 들어와도
+      // 이 지점을 거치므로 가사창이 열린 채 멘트를 가리지 않는다.
+      // closeLyrics가 오버레이 히스토리 항목까지 걷어내고, 설정
+      // 팝업 등 다른 오버레이는 건드리지 않는다.
+      closeLyrics();
       // 멘트 소리가 나가기 전에 글자부터 피드에 올린다. 이미 기록된
       // 구간(채팅 답장 등)이면 같은 텍스트가 있어 중복 표시되지 않는다.
       setPendingMent({
@@ -2602,6 +2632,7 @@ export function App() {
         songAudioUrl: segment.songAudioUrl,
         segmentType: segment.segmentType,
         corner: segment.corner,
+        clientRequestId: null,
         createdAt: new Date().toISOString(),
       });
       mentPhaseStartRef.current = Date.now();
@@ -2696,6 +2727,8 @@ export function App() {
       speak,
       stopPreview,
     ],
+    // closeLyrics는 ref와 setState만 읽는 안정적인 동작이다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   );
   runSegmentRef.current = runSegment as typeof runSegmentRef.current;
 
@@ -2737,10 +2770,10 @@ export function App() {
       broadcastingRef.current = true;
       setBroadcasting(true);
       liveRef.current.broadcasting = true;
-      // 채팅 답장 대기 중에 곡이 끝나면, 옛 주제로 다음 구간을
-      // 만들지 않고 답장이 올 때까지 기다린다. 답장 구간이
-      // 실행되면 이 자동 전환은 세대 토큰으로 무효가 되고,
-      // 답장이 곡 없이 끝나거나 실패하면 그때 이어서 만든다.
+      // PD 답장 대기 중에 곡이 끝나면, 옛 방향으로 다음 구간을
+      // 만들지 않고 답장이 올 때까지 기다린다. 답장이 신청곡
+      // 접수·주제 변경이면 그 방향으로, 일반 대화면 준비해 둔
+      // 구간 그대로 이어진다.
       if (intent === "advance" && chatPendingRef.current) {
         setBusy("DJ가 다음 곡을 고르는 중…");
         const waitStart = Date.now();
@@ -2761,7 +2794,15 @@ export function App() {
       // 구간을 또 만들지 않고 그 결과를 기다린다. 중복 생성이
       // 겹치면 서로 서버 자원을 나눠 써 둘 다 결과 확인 시간을
       // 넘기고, 준비분이 버려진 채 방송이 멈춘다(2026-12-19 실측).
-      if (!hint && !prefetchedRef.current && prefetchPromiseRef.current) {
+      // 채팅 맥락 재생성이 도는 중이어도 옛 준비분 폴백이 있으면
+      // 곡 종료 자동 전환은 기다리지 않고 바로 이어진다. 다음곡
+      // 버튼(intent=next)은 새 맥락 멘트를 기다린다.
+      if (
+        !hint &&
+        !prefetchedRef.current &&
+        prefetchPromiseRef.current &&
+        !(intent === "advance" && fallbackPrefetchRef.current)
+      ) {
         setBusy("DJ가 다음 곡을 고르는 중…");
         await Promise.race([
           prefetchPromiseRef.current.catch(() => null),
@@ -2774,9 +2815,19 @@ export function App() {
       }
       // 미리 준비해 둔 다음 멘트가 있으면 곡 종료 즉시 이어진다.
       // 단, 옛 주제로 준비된 멘트·곡은 폐기하고 새로 만든다.
-      const readyEntry = !hint ? prefetchedRef.current : null;
+      // 채팅 맥락 재생성이 아직 안 끝났으면 자동 전환에 한해 옛
+      // 준비분 폴백을 써서 전환을 늦추지 않는다.
+      const readyEntry = !hint
+        ? (prefetchedRef.current ??
+          (intent === "advance" ? fallbackPrefetchRef.current : null))
+        : null;
       if (readyEntry && readyEntry.topic === liveRef.current.topic) {
         prefetchedRef.current = null;
+        fallbackPrefetchRef.current = null;
+        // 재생성 중이던 프리페치가 뒤늦게 도착해 다음 준비분으로
+        // 잡히지 않게 세대를 올린다(그 구간은 버려진다).
+        prefetchGenRef.current += 1;
+        prefetchPromiseRef.current = null;
         setNextMentState("");
         revealWithRetry(readyEntry.segment);
         setNotice("");
@@ -2785,14 +2836,16 @@ export function App() {
       }
       if (readyEntry) {
         prefetchedRef.current = null;
+        fallbackPrefetchRef.current = null;
         setNextMentState("");
       }
       setBusy(intent === "start" ? "DJ가 방송을 여는 중…" : "DJ가 다음 곡을 고르는 중…");
       try {
-        // 생성하는 동안 주제가 바뀌면(설정에서 직접 변경 등) 옛
-        // 주제로 만든 구간은 버리고 새 주제로 다시 만든다.
+        // 생성하는 동안 주제가 바뀌거나 PD가 신청곡을 접수하면
+        // 옛 방향으로 만든 구간은 버리고 다시 만든다.
         for (let attempt = 0; attempt < 4; attempt++) {
           const topicAtStart = liveRef.current.topic;
+          const pdSeqAtStart = pdSeqRef.current;
           const avoid: string[] = [];
           const cur = currentSongRef.current;
           if (cur?.title && intent !== "start") avoid.push(`${cur.artist} - ${cur.title}`);
@@ -2857,14 +2910,17 @@ export function App() {
           if (myFetch !== fetchSeqRef.current || !broadcastingRef.current) {
             return;
           }
-          if (topicAtStart !== liveRef.current.topic) {
+          if (
+            topicAtStart !== liveRef.current.topic ||
+            pdSeqAtStart !== pdSeqRef.current
+          ) {
             if (attempt < 3) continue;
-            // 주제가 계속 바뀌는 중이면 옛 구간을 틀지 않는다.
-            // 자동 전환이면 새 주제로 한 번 더 시도한다.
+            // 방향이 계속 바뀌는 중이면 옛 구간을 틀지 않는다.
+            // 자동 전환이면 새 방향으로 한 번 더 시도한다.
             if (intent === "advance") {
               void fetchAndRunRef.current("advance");
             } else {
-              setNotice("주제가 바뀌어 다음 곡을 다시 골라주세요.");
+              setNotice("방향이 바뀌어 다음 곡을 다시 골라주세요.");
             }
             return;
           }
@@ -2923,16 +2979,26 @@ export function App() {
     setNeedSoundTap(false);
     clearWatchdog();
     if (!broadcastingRef.current) {
+      // 곡이 자연 종료되면 열려 있던 가사 패널도 함께 닫는다.
+      // closeLyrics가 오버레이 히스토리 항목까지 걷어내 닫힌 뒤
+      // 백 버튼이 방송을 끄지 않는다(설정 등 다른 오버레이 무침범).
+      if (phaseRef.current === "song") closeLyrics();
       phaseRef.current = "idle";
       setPlayerLabel("대기 중");
       return;
     }
     if (phaseRef.current === "song") {
+      // 같은 곡 재시도(retryDirectSong)면 가사는 그대로 둔다.
       if (retryDirectSong()) return;
+      // 다음 멘트/곡으로 넘어갈 때 가사 패널이 열린 채 남지
+      // 않게 곡 종료 시점에 함께 닫는다(v48).
+      closeLyrics();
       directPlayRef.current = null;
       setPlayerLabel("곡 종료");
       void fetchAndRunRef.current("advance");
     }
+    // closeLyrics는 ref와 setState만 읽는 안정적인 동작이다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clearWatchdog, retryDirectSong, setNeedSoundTap]);
   const handleEndedRef = useRef(handleEnded);
   handleEndedRef.current = handleEnded;
@@ -3273,6 +3339,24 @@ export function App() {
     }
   }, [messages, pendingMent]);
 
+  // 낙관적 채팅 말풍선은 같은 clientRequestId의 서버 기록이
+  // 도착하면 걷어낸다(서버 행이 그 자리를 대신한다). 전송에
+  // 실패해 서버 기록이 없으면 말풍선은 화면에 남는다.
+  useEffect(() => {
+    if (
+      optimisticChats.some((o) =>
+        messages.some((m) => m.clientRequestId === o.clientRequestId),
+      )
+    ) {
+      setOptimisticChats((prev) =>
+        prev.filter(
+          (o) =>
+            !messages.some((m) => m.clientRequestId === o.clientRequestId),
+        ),
+      );
+    }
+  }, [messages, optimisticChats]);
+
   // ---------- 스크롤 ----------
   // 기록이 100개 상한에 닿으면 messages.length가 그대로라, 마지막
   // 메시지 id와 임시 멘트까지 봐야 새 멘트가 올라올 때 따라 내려간다.
@@ -3280,7 +3364,15 @@ export function App() {
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, lastMessageId, pendingMent?.id, busy, layout]);
+  }, [
+    messages.length,
+    lastMessageId,
+    pendingMent?.id,
+    optimisticChats.length,
+    pdReading,
+    busy,
+    layout,
+  ]);
 
   // 키보드 높이가 바뀌면(열림·닫힘·키보드 종류 전환) 레이아웃이
   // 다시 잡힌 뒤 피드 맨 아래를 입력창 위에 고정한다. 포커스
@@ -3620,43 +3712,13 @@ export function App() {
     return () => window.clearInterval(t);
   }, [showLyrics, lyricsIsCurrentSong, playing, localSongPositionSec]);
 
-  // 곡이 바뀌면 그 곡에 맞춰 둔 오프셋을 불러온다.
-  useEffect(() => {
-    if (!lyricsKey) {
-      setLyricsOffset(0);
-      return;
-    }
-    const saved = Number(
-      localStorage.getItem(`radio-lyrics-offset:${lyricsKey}`),
-    );
-    setLyricsOffset(Number.isFinite(saved) ? saved : 0);
-  }, [lyricsKey]);
-  const adjustLyricsOffset = (delta: number) => {
-    setLyricsOffset((prev) => {
-      const next = Math.round((prev + delta) * 10) / 10;
-      if (lyricsKey) {
-        if (next === 0) {
-          localStorage.removeItem(`radio-lyrics-offset:${lyricsKey}`);
-        } else {
-          localStorage.setItem(
-            `radio-lyrics-offset:${lyricsKey}`,
-            String(next),
-          );
-        }
-      }
-      return next;
-    });
-  };
-
   // 싱크 가사면 지금 부르는 줄을 표시하고, 재생 중에는 그 줄이
   // 보이게 가사 영역 안에서만 스크롤한다(페이지·재생은 그대로).
   // 가사 출처 음원과 실제 재생 음원의 길이가 다르면(공식 MV
-  // 인트로 등) 줄 시각을 길이 비율로 보정하고, 수동 오프셋을
-  // 그 위에 더한다.
+  // 인트로 등) 줄 시각을 길이 비율로 보정한다. 수동 오프셋
+  // 버튼줄은 v48에서 제거해 저장된 값도 쓰지 않는다(항상 0).
   const lyricsData =
     lyrics && lyrics.key === lyricsKey ? lyrics.data : null;
-  const lyricsHasSync =
-    !!lyricsData?.found && lyricsData.lines.some((l) => l.t !== null);
   const actualDur = progress.dur;
   const sourceDur = lyricsData?.sourceDurationSec ?? null;
   const lyricTimeScale =
@@ -3680,7 +3742,7 @@ export function App() {
     lyricsData.lines.forEach((line, i) => {
       if (
         line.t !== null &&
-        line.t * lyricTimeScale + lyricsOffset <= pos + 0.15
+        line.t * lyricTimeScale <= pos + 0.15
       ) {
         liveLyricIdx = i;
       }
@@ -3940,17 +4002,12 @@ export function App() {
   };
 
   const chatMutation = useMutation({
-    // 답장 생성(선곡·공식 음원 확인·멘트 음성)이 길어지면 앱이
-    // 결과를 확인하지 못한 채 오류로 끝날 수 있다. 서버는 같은
-    // requestId 재시도를 멱등하게 받아 처리 중 답장에 붙거나
-    // 완성된 답장을 그대로 돌려주므로, 같은 requestId로 다시
-    // 확인해 답장을 버리지 않는다. (2026-12-19 실측: 답장은
-    // 서버에 기록됐는데 화면엔 영어 오류만 뜨고 곡이 안 나옴)
-    mutationFn: async (vars: {
-      text: string;
-      requestId: string;
-      intent: number;
-    }) => {
+    // PD 답장 생성(분류·공식 음원 확인)이 길어지면 앱이 결과를
+    // 확인하지 못한 채 오류로 끝날 수 있다. 서버는 같은 requestId
+    // 재시도를 멱등하게 받아 처리 중 답장에 붙거나 완성된 답장을
+    // 그대로 돌려주므로, 같은 requestId로 다시 확인해 답장을
+    // 버리지 않는다.
+    mutationFn: async (vars: { text: string; requestId: string }) => {
       let lastError: unknown = null;
       for (let attempt = 0; attempt < 4; attempt++) {
         try {
@@ -3965,11 +4022,21 @@ export function App() {
             genre: liveRef.current.genre,
             mentLength: liveRef.current.mentLength,
             topic: liveRef.current.topic,
+            broadcasting: broadcastingRef.current,
+            currentSongTitle: currentSongRef.current?.title ?? null,
+            currentSongArtist: currentSongRef.current?.artist ?? null,
+            // 직전 멘트 본문. 퀴즈 출제 직후 기록에 오르기 전
+            // 임시 멘트까지 PD가 맥락으로 보게 한다.
+            recentMentText: (
+              pendingMent?.text ??
+              [...messages].reverse().find((m) => m.role === "dj")?.text ??
+              null
+            )?.slice(0, 1000) ?? null,
           });
         } catch (error) {
           lastError = error;
           if (attempt < 3) {
-            setNotice("DJ 답장이 늦어 확인하는 중이에요…");
+            setNotice("PD 답장이 늦어 확인하는 중이에요…");
             await new Promise((resolve) =>
               window.setTimeout(resolve, 1500),
             );
@@ -3980,63 +4047,110 @@ export function App() {
         ? lastError
         : new Error("메시지를 보내지 못했어요.");
     },
-    onSuccess: async (result, vars) => {
-      chatPendingRef.current = false;
-      // 주제가 바뀌었으면 옛 주제로 준비해 둔 다음 멘트·곡은
-      // 폐기한다. 새 주제 곡이 흐르는 동안 새 방향으로 다시 준비된다.
-      if (result.topic !== liveRef.current.topic) discardPrefetch();
+    onSuccess: async (result) => {
+      // 뒤에 대기 중인 채팅이 있으면 PD 처리가 아직 이어지므로
+      // 채팅 대기 상태를 풀지 않고 다음 멘트 준비도 깨우지 않는다.
+      const moreQueued = chatQueueCountRef.current > 1;
+      if (!moreQueued) chatPendingRef.current = false;
+      // PD가 신청곡을 접수했거나 주제를 바꿨으면, 옛 방향으로
+      // 준비해 둔 다음 멘트·곡은 버린다. 다음 멘트는 접수곡·새
+      // 주제로 다시 준비되고, 지금 곡은 그대로 흐른다.
+      // 일반 대화·퀴즈 답이어도 다음 멘트 첫부분이 채팅 흐름을
+      // 이어받아야 하므로, 준비분은 새 맥락으로 다시 만든다.
+      // 옛 준비분은 폴백으로 남겨 재생성이 곡 종료 전에 못
+      // 끝나도 전환이 늦어지지 않게 한다.
+      pdSeqRef.current += 1;
+      if (result.queuedSong || result.topic !== liveRef.current.topic) {
+        discardPrefetch();
+      } else if (prefetchedRef.current || prefetchPromiseRef.current) {
+        if (prefetchedRef.current) {
+          fallbackPrefetchRef.current = prefetchedRef.current;
+        }
+        prefetchGenRef.current += 1;
+        prefetchedRef.current = null;
+        prefetchPromiseRef.current = null;
+        setNextMentState("");
+      }
       setTopicState(result.topic);
       liveRef.current.topic = result.topic;
+      setNotice("");
       await invalidate();
-      if (!result.segment) return;
-      // 답장이 만들어지는 동안 종료·재시작·다음곡 등 새 조작이
-      // 있었으면, 답장 글자는 피드에 남기되 멘트로 끼어들거나
-      // 꺼진 방송을 되살리지는 않는다.
-      if (vars.intent !== intentSeqRef.current) return;
-      fetchSeqRef.current += 1;
-      // 곡 없는 답장이면 지금 곡 위치를 기억해 멘트 뒤 이어 튼다.
-      const resume: ResumeState | null =
-        !result.segment.playSong &&
-        phaseRef.current === "song" &&
-        currentSongRef.current
-          ? {
-              song: currentSongRef.current,
-              positionSec: Math.max(0, localSongPositionSec()),
-            }
-          : null;
-      broadcastingRef.current = true;
-      setBroadcasting(true);
-      liveRef.current.broadcasting = true;
-      await runSegment(result.segment, { resume });
+      // 곡 재생 중이면 다음 멘트 준비를 곧바로 다시 깨운다.
+      // (안전망 인터벌도 있지만 접수곡 준비를 늦추지 않는다.)
+      if (!moreQueued) startPrefetch(true);
     },
     onError: () => {
-      chatPendingRef.current = false;
+      if (chatQueueCountRef.current <= 1) chatPendingRef.current = false;
       // 영어 원문 오류를 그대로 띄우지 않는다. 서버에 답장이
       // 기록돼 있을 수 있으니 기록을 다시 불러와 피드에 보이게 한다.
-      setNotice("DJ 답장을 받지 못했어요. 잠시 후 다시 말씀해 주세요.");
+      setNotice("PD 답장을 받지 못했어요. 잠시 후 다시 말씀해 주세요.");
       void invalidate();
     },
   });
 
-  const sendChat = async (e: FormEvent) => {
+  const sendChat = (e: FormEvent) => {
     e.preventDefault();
     const text = chatText.trim();
-    if (!text || chatMutation.isPending) return;
+    if (!text) return;
     unlockAudio();
-    directPlayRef.current = null;
-    // 답장이 주제를 바꿀 수 있으니, 답장이 올 때까지 다음 멘트
-    // 준비를 멈추고 기존 준비분도 버린다. 안 그러면 안전망이
-    // 옛 주제로 다시 준비해 새 주제 곡 뒤에 한 번 나간다.
-    chatPendingRef.current = true;
-    discardPrefetch();
-    cancelNextPrep();
-    await ensureCriteria();
+    const requestId = `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    // 순서 보장: 내가 쓴 글을 피드에 먼저 표시한다. 서버 액션
+    // 호출과 "PD가 읽고 있어요…" 표시는 말풍선이 실제로 화면에
+    // 그려진 뒤에야 시작한다.
+    setOptimisticChats((prev) => [
+      ...prev,
+      {
+        id: -1 - ++optimisticSeqRef.current,
+        role: "user",
+        text,
+        songTitle: null,
+        songArtist: null,
+        videoId: null,
+        videoTitle: null,
+        audioUrl: null,
+        voice: null,
+        previewUrl: null,
+        artworkUrl: null,
+        songAudioUrl: null,
+        segmentType: null,
+        corner: null,
+        clientRequestId: requestId,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
     setChatText("");
-    chatMutation.mutate({
-      text,
-      requestId: `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`,
-      intent: ++intentSeqRef.current,
+    // PD가 글을 읽고 분류할 때까지 다음 멘트 새 준비만 멈춘다.
+    // 지금 곡·멘트와 이미 준비된 다음 구간은 건드리지 않는다.
+    chatPendingRef.current = true;
+    // 말풍선 렌더+스크롤+페인트가 끝나는 시점. double rAF라
+    // 첫 프레임에 그려지고 두 번째 콜백은 그 뒤에 온다.
+    const painted = new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve());
+      });
     });
+    // 연달아 보내도 각 글은 먼저 표시되고, PD 처리는 보낸
+    // 순서대로 순차로 돈다.
+    chatQueueCountRef.current += 1;
+    const run = chatQueueRef.current.then(async () => {
+      await painted;
+      setPdReading(true);
+      try {
+        await ensureCriteria();
+        await chatMutation.mutateAsync({ text, requestId });
+      } catch {
+        // 오류 표시는 chatMutation.onError가 맡고, 내 글
+        // 말풍선은 화면에 남는다.
+      } finally {
+        chatQueueCountRef.current -= 1;
+        if (chatQueueCountRef.current <= 0) {
+          chatQueueCountRef.current = 0;
+          setPdReading(false);
+          chatPendingRef.current = false;
+        }
+      }
+    });
+    chatQueueRef.current = run.catch(() => undefined);
   };
 
   const saveMutation = useMutation({
@@ -4500,11 +4614,18 @@ export function App() {
 
   // 채팅 흐름. 멘트 중인 구간은 실제 기록이 도착하기 전에도 글자가
   // 보이도록 임시 행을 맨 뒤에 붙인다(같은 텍스트가 이미 있으면 제외).
-  const feedMessages: Msg[] =
-    pendingMent &&
+  // 내가 쓴 채팅의 낙관적 말풍선도 서버 기록이 도착하기 전에
+  // 맨 뒤에 붙이고, 같은 clientRequestId 기록이 오면 제외한다.
+  const feedMessages: Msg[] = [
+    ...(pendingMent &&
     !messages.some((m) => m.role === "dj" && m.text === pendingMent.text)
       ? [...messages, pendingMent]
-      : messages;
+      : messages),
+    ...optimisticChats.filter(
+      (o) =>
+        !messages.some((m) => m.clientRequestId === o.clientRequestId),
+    ),
+  ];
   const chatEl = (
     <div
       ref={scrollRef}
@@ -4522,7 +4643,9 @@ export function App() {
             <br />
             곡이 소리만으로 이어져요.
             <br />
-            채팅으로 신청곡이나 주제를 던져도 돼요.
+            채팅에 글을 쓰면 PD가 읽고 답해요.
+            <br />
+            신청곡·주제는 다음 멘트부터 반영돼요.
           </p>
         </div>
       ) : (
@@ -4532,6 +4655,44 @@ export function App() {
               <li key={m.id} className="flex justify-end">
                 <div className="max-w-[82%] rounded-2xl rounded-br-md bg-[var(--accent)] px-3 py-2 text-[15px] leading-[1.6] text-[var(--on-accent)]">
                   {m.text}
+                </div>
+              </li>
+            ) : m.role === "pd" ? (
+              <li key={m.id} className="flex gap-2.5">
+                <div
+                  aria-hidden
+                  className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--warm-soft)] text-[13px]"
+                >
+                  🎧
+                </div>
+                <div className="min-w-0 max-w-[86%]">
+                  <p className="text-[11px] font-bold text-[var(--dim)]">
+                    PD ·{" "}
+                    {new Date(m.createdAt).toLocaleTimeString("ko-KR", {
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </p>
+                  <div className="mt-0.5 rounded-2xl rounded-tl-md bg-[var(--surface-alt)] px-3 py-2">
+                    <p className="text-[15px] leading-[1.65] whitespace-pre-wrap">
+                      {m.text}
+                    </p>
+                    {m.segmentType === "pd-request" && (
+                      <p className="mt-1.5 inline-block rounded-full bg-[var(--warm-soft)] px-2 py-0.5 text-[11px] font-bold">
+                        🎧 신청곡 접수 · 다음 멘트에 이어져요
+                      </p>
+                    )}
+                    {m.segmentType === "pd-topic" && (
+                      <p className="mt-1.5 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
+                        🎯 주제 반영 · 다음 멘트부터
+                      </p>
+                    )}
+                    {m.segmentType === "pd-topic-clear" && (
+                      <p className="mt-1.5 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
+                        🎯 주제 해제 · 다음 멘트부터
+                      </p>
+                    )}
+                  </div>
                 </div>
               </li>
             ) : (
@@ -4658,9 +4819,9 @@ export function App() {
           )}
         </ul>
       )}
-      {(busy || chatMutation.isPending) && (
+      {(busy || pdReading) && (
         <p className="pb-2 pl-9 text-[13px] text-[var(--dim)]">
-          {chatMutation.isPending ? "DJ가 답하는 중…" : busy}
+          {pdReading ? "PD가 읽고 있어요…" : busy}
         </p>
       )}
     </div>
@@ -4723,50 +4884,6 @@ export function App() {
           ✕ 닫기
         </button>
       </div>
-      {lyricsHasSync && lyricsIsCurrentSong && (
-        <div
-          className={`flex shrink-0 items-center gap-1.5 px-4 pb-1 ${
-            isStudio ? "lg:mx-auto lg:w-full lg:max-w-[760px] lg:px-6" : ""
-          }`}
-        >
-          <span className="text-[11px] font-medium text-[var(--dim)]">
-            가사 싱크
-          </span>
-          <button
-            type="button"
-            aria-label="가사 싱크 0.5초 당기기"
-            onClick={() => adjustLyricsOffset(-0.5)}
-            className="rounded-full bg-[var(--surface-alt)] px-2.5 py-1 text-[11px] font-bold"
-          >
-            −0.5초
-          </button>
-          <span className="min-w-12 text-center text-[11px] font-bold tabular-nums">
-            {lyricsOffset > 0 ? "+" : ""}
-            {lyricsOffset.toFixed(1)}초
-          </span>
-          <button
-            type="button"
-            aria-label="가사 싱크 0.5초 늦추기"
-            onClick={() => adjustLyricsOffset(0.5)}
-            className="rounded-full bg-[var(--surface-alt)] px-2.5 py-1 text-[11px] font-bold"
-          >
-            +0.5초
-          </button>
-          {lyricsOffset !== 0 && (
-            <button
-              type="button"
-              aria-label="가사 싱크 오프셋 초기화"
-              onClick={() => adjustLyricsOffset(-lyricsOffset)}
-              className="rounded-full bg-[var(--surface-alt)] px-2.5 py-1 text-[11px] font-medium text-[var(--dim)]"
-            >
-              초기화
-            </button>
-          )}
-          <span className="min-w-0 flex-1 truncate text-right text-[11px] text-[var(--dim)]">
-            {playing ? fmt(lyricPos) : ""}
-          </span>
-        </div>
-      )}
       <div
         ref={lyricsScrollRef}
         onWheel={() => {
@@ -4883,7 +5000,7 @@ export function App() {
         }`}
       >
         <input
-          aria-label="DJ에게 메시지 보내기"
+          aria-label="PD에게 메시지 보내기"
           value={chatText}
           onChange={(e) => setChatText(e.target.value)}
           onFocus={() => {
@@ -4901,14 +5018,14 @@ export function App() {
           onBlur={() => {
             chatFocusedRef.current = false;
           }}
-          placeholder="신청곡이나 주제를 던져보세요"
+          placeholder="PD에게 신청곡·주제·그냥 말을 걸어보세요"
           {...FIELDS.sendChat.text}
           className="min-w-0 flex-1 rounded-full bg-[var(--surface)] px-3.5 py-2 text-sm shadow-sm outline-none placeholder:text-[var(--dim)]"
         />
         <button
           type="submit"
           aria-label="메시지 보내기"
-          disabled={!chatText.trim() || chatMutation.isPending}
+          disabled={!chatText.trim()}
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-lg font-bold text-[var(--on-accent)] disabled:opacity-40"
         >
           ↑

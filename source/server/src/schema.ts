@@ -2,7 +2,8 @@ import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const messages = sqliteTable("messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  role: text("role", { enum: ["dj", "user"] }).notNull(),
+  // dj(방송 멘트) | user(청취자) | pd(채팅창에서 답하는 PD)
+  role: text("role", { enum: ["dj", "user", "pd"] }).notNull(),
   text: text("text").notNull(),
   songTitle: text("song_title"),
   songArtist: text("song_artist"),
@@ -113,4 +114,24 @@ export const chatRequests = sqliteTable("chat_requests", {
   djMessageId: integer("dj_message_id"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
+});
+
+// PD가 채팅에서 접수한 신청곡 대기열. 지금 곡을 끊지 않고,
+// 다음 멘트 구간이 이 순서대로 신청곡을 이어 튼다. 구간이 실제로
+// 공개될 때(insertDj) 해당 행이 done으로 바뀐다.
+export const pendingRequests = sqliteTable("pending_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  deviceId: text("device_id"),
+  title: text("title").notNull(),
+  artist: text("artist").notNull().default(""),
+  // 접수한 청취자 원문. 멘트 맥락과 중복 접수 판단에 쓴다.
+  text: text("text").notNull().default(""),
+  // 접수한 채팅의 requestId. 재시도 시 같은 접수 결과를 돌려준다.
+  sourceRequestId: text("source_request_id"),
+  status: text("status", { enum: ["pending", "done", "failed"] })
+    .notNull()
+    .default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
 });

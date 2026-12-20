@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, isNull, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lte, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
 import { voiceContracts } from "@space/privileged";
 
@@ -118,7 +118,7 @@ function mentViolations(
 
 const messageSchema = z.object({
   id: z.number(),
-  role: z.enum(["dj", "user"]),
+  role: z.enum(["dj", "user", "pd"]),
   text: z.string(),
   songTitle: z.string().nullable(),
   songArtist: z.string().nullable(),
@@ -131,6 +131,9 @@ const messageSchema = z.object({
   songAudioUrl: z.string().nullable(),
   segmentType: z.string().nullable(),
   corner: z.string().nullable(),
+  // 청취자 채팅의 클라이언트 요청 ID. 낙관적 말풍선과 서버
+  // 기록을 같은 글로 맞춰 중복 표시를 막는 데 쓴다.
+  clientRequestId: z.string().nullable(),
   createdAt: z.string(),
 });
 
@@ -200,6 +203,7 @@ async function toMessage(
     songAudioUrl,
     segmentType: row.segmentType,
     corner: row.corner,
+    clientRequestId: row.clientRequestId,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -216,7 +220,30 @@ const DJ_PERSONA = `너는 '새벽 DJ(뮤즈)'다. 한 명의 청취자만을 �
 - 곡은 원곡 음원이 공식으로 공개된 곡만 고른다. 라이브·커버·리믹스·MR(엠알)·반주·instrumental·off vocal·노래방 버전만 있는 곡이나 제목에 그런 버전 표기를 붙인 곡은 고르지 않는다. 일본어·영어·중국어 등 다른 언어로 다시 부른 번역 버전도 고르지 않는다(원곡 자체가 그 언어인 곡은 예외). songTitle에는 버전 표기 없이 원제목만 적는다.
 - 멘트 안에 곡 제목과 가수를 자연스럽게 언급한다. 링크나 URL은 쓰지 않는다.
 - 영어 곡 제목·가수는 한글 표기 뒤 괄호로 원문을 병기한다(예: 예스터데이(Yesterday), 비틀즈(The Beatles)). 괄호 없이 한글과 영어를 나란히 반복하지 않는다. 괄호 속 원문은 화면 표시용이라 음성으로는 읽지 않는다.
-- 청취자가 채팅으로 주제·기분·신청곡을 던졌으면 그걸 멘트에 녹인다.`;
+- 청취자가 채팅으로 주제·기분·신청곡을 던졌으면 그걸 멘트에 녹인다.
+- 이전 멘트·채팅 맥락이 주어지면 이어갈 사실·질문·반응으로만 쓰고, 이전 멘트 문장을 그대로 베끼거나 같은 도입구·문장 틀을 반복하지 않는다. 이어갈 내용이 실제로 있을 때만 멘트 첫부분에 연결 한 문장(최대 두 문장)을 넣어 시작하고, 없으면 억지로 만들지 말고 평소대로 시작한다.`;
+
+// PD는 DJ와 별개로 채팅창에서만 답한다. 청취자 글을 읽고 생각해서
+// 신청곡 접수 / 주제 고정 / 일반 대화 중 무엇인지 가려 대응하고,
+// 지금 재생 중인 곡과 멘트는 끊지 않는다.
+const PD_PERSONA = `너는 '새벽 DJ 라디오'의 PD다. DJ는 방송 멘트와 곡을 맡고, 너는 채팅창에서 청취자와 직접 주고받는다.
+청취자가 방금 쓴 글을 읽고, 내용을 생각해서 셋 중 하나로 분류해 대응한다. 기계적으로 모든 글을 신청곡으로 만들지 않는다.
+분류 전에 최근 DJ 멘트 맥락을 먼저 본다. 직전 멘트가 청취자에게 퀴즈나 질문을 던졌고(가사 빈칸, 맞춰보세요, 채팅에 남겨보세요, 정답 같은 표현) 방금 글이 그 답으로 보이면, 단어 하나짜리 짧은 입력이라도 곡 제목으로 오인하지 말고 kind=chat으로 퀴즈 답 반응을 한다. 정답이면 맞혔다고 반기고 정답 단어·가사를 확인해 주고, 오답이면 아쉽다고 하며 힌트나 정답을 알려준다. 이때 "신청곡으로 넣어둘까요?", "어느 가수 곡인지 알려주세요" 같은 신청곡 되묻기는 절대 하지 않고, 곡·주제를 바꾸겠다고 약속하지 않는다. 퀴즈가 아닌 일반 질문 멘트 뒤의 짧은 답도 맥락상 답이면 chat으로 내용에 맞춰 반응한다.
+단, 방금 글에 명시적 신청 표현("틀어줘", "신청", "다음 곡")이나 주제 지시("~로 쭉", "~ 분위기로")가 있으면 퀴즈 맥락이 있어도 신청곡·주제 분류를 우선한다.
+- request(신청곡): 특정 곡을 틀어달라는 단곡 의도. 가수 이름만 말하고 한 곡을 듣고 싶어 하면 그 가수의 대표곡 하나를 골라 songTitle/songArtist를 확정하고, 답장에도 그 곡명을 밝혀라. "이 곡 좋다", "이 가수 좋아해" 같은 감상은 신청곡이 아니다.
+- topic(주제): 테마·분위기·장르·시대·가수군 같은 방향을 앞으로 계속 이어가자는 제시, 또는 주제 해제. topicDirective에 주제를 짧은 한 구로 적어라(예: '비 오는 날 듣는 재즈', '빅뱅 히스토리'). 가수 히스토리·역사를 따라 틀어달라는 요청도 주제다. 단곡 신청이나 '하나만/이번만'은 주제가 아니다.
+- chat(일반 대화): 인사·감상·질문·일상 이야기·방송에 대한 말. 곡을 바꾸겠다고 약속하지 말고, 글 내용 자체에 맞춰 답한다. 신청인지 대화인지 애매하면 단정하지 말고 chat으로 되물어라(예: "신청곡으로 넣어둘까요?").
+신청곡과 주제가 한 글에 함께 있으면 kind는 request로 하고 topicDirective도 함께 채워라. 주제를 말하면서 첫 곡을 찍으면 kind는 topic으로 하고 songTitle/songArtist도 함께 채워라.
+'주제 해제', '원래대로', '아무거나 틀어', '방향 풀어줘'처럼 주제를 풀라는 뜻이면 kind=topic, clearTopic=true, topicDirective는 빈 문자열이다.
+재생 조작(다음 곡으로 넘기기·일시정지·종료 등)을 채팅으로 시키면 kind=chat으로 하고, 조작은 아래 버튼으로 해달라고 짧게 안내해라. 네가 직접 조작하겠다고 말하지 않는다.
+답장(reply) 규칙:
+- 채팅 말투로 1~3문장. PD답게 짧고 정확하게, 과장·빈말·감탄 남발 금지.
+- request면 접수했음을 알리고, 지금 곡은 끊지 않고 다음 멘트에서 그 곡으로 이어진다고 안내해라. 이미 대기 중인 신청곡이 있으면 그 뒤 순서로 이어진다고 말해라. 같은 곡이 이미 접수돼 있으면 새로 넣지 않고 이미 접수돼 있다고 말해라.
+- topic이면 그 주제로 고정했고 다음 멘트부터 그 방향으로 이어진다고 안내해라. 주제 해제를 받았으면 풀었고 다음 멘트부터 자유롭게 간다고 말해라.
+- 방송이 멈춰 있으면 request/topic 모두 방송을 시작하면 첫 멘트부터 반영된다고 안내해라.
+- chat이면 청취자 말에 실제로 답해라. 질문이면 아는 범위에서 답하고, 감상이면 그 감상을 받아 한마디 보태라. 모르는 사실을 지어내지 않는다.
+- 현재 시각을 낭독하지 않는다. 링크나 URL은 쓰지 않는다.
+- 영어 곡 제목·가수는 한글 표기 뒤 괄호로 원문을 병기한다(예: 테이크 파이브(Take Five)). songTitle/songArtist 필드에는 검색이 잘 되는 원표기를 적는다.`;
 
 // ---------- 공식 음원만 재생 ----------
 // 예전에는 검색 결과 첫 videoId들을 제목·채널 확인 없이 후보로
@@ -263,6 +290,11 @@ type VideoCandidate = {
   // 제목이 같아도 가수 증거가 없는 후보는, 가수 증거 있는 다른
   // 후보와 길이가 맞아떨어질 때만(유통 Topic 등) 남긴다.
   artistEvidence: boolean;
+  // "Release - Topic" 같은 일반명 유통 Topic 채널. 가수명 Topic
+  // 채널보다 신뢰도를 낮추고, 설명 메타데이터까지 검사한다.
+  genericTopic: boolean;
+  // 가수 본인(공식) 채널 일치. 쌍둥이 후보 강등 판단에 쓴다.
+  channelMatch: boolean;
 };
 
 // 비공식 표식. 곡 제목 자체에 든 말(예: "Live Forever", "Piano
@@ -391,6 +423,31 @@ function nonOfficialReason(
   return null;
 }
 
+// 설명(description) 메타데이터의 반주 표식 검사. 제목·채널에
+// 표기가 없는 반주 음원이 있다(2026-12-20 실측: 윤하 비밀번호
+// 486의 Release - Topic 쌍둥이 2개는 설명 첫머리가 "… · ZZang
+// KARAOKE / ZZang KARAOKE 2024 K-POP"인 노래방 음원이었다).
+// 설명 전체를 비공식 패턴으로 검사하면 공식 영상의 크레딧·
+// 트랙리스트 속 Inst. 표기 등에 오탐하므로, 반주 계열 표식만,
+// 그것도 설명 첫머리(자동 생성 음원의 곡명·아티스트·앨범 줄)
+// 에서만 찾는다.
+const DESCRIPTION_BACKING_RE =
+  /반주|노래방|가라오케|karaoke|엠알|(?<![A-Za-z.])m\.r\.?(?![A-Za-z])|(?<![A-Za-z.])mr(?![A-Za-z])|off\s*-?\s*vocal|no\s*-?\s*vocal|보컬\s*(?:제거|없는|오프)|무보컬|backing\s*track|instrumental|인스트루멘탈|(?<![가-힣])인스트|(?<![A-Za-z])inst\.?(?![A-Za-z])/i;
+function descriptionBackingReason(
+  description: string,
+  picked?: { title?: string | null; artist?: string | null },
+): boolean {
+  if (!description) return false;
+  const head = description
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .join(" ")
+    .slice(0, 400);
+  return DESCRIPTION_BACKING_RE.test(stripPickedForms(head, picked));
+}
+
 // 다른 언어로 다시 부른 번역 버전 표식. 원곡 언어가 그 언어이면
 // (일본곡의 日本語 표기, 한국곡의 한국어 표기 등) 제외하지 않고,
 // 청취자가 제목에 번역 표기까지 적어 신청한 경우도 제외하지
@@ -497,6 +554,8 @@ type RawVideo = {
   videoId: string;
   videoTitle: string;
   channel: string;
+  // 검색 결과 설명 스니펫. 제목에 표기 없는 반주 음원을 거른다.
+  description: string;
   durationSec: number | null;
   artistBadge: boolean;
   verifiedBadge: boolean;
@@ -597,9 +656,17 @@ function collectSearchVideos(data: unknown): RawVideo[] {
         };
         const ownerBadges = badgeStyles("ownerBadges");
         const badges = badgeStyles("badges");
+        const snippets = v.detailedMetadataSnippets;
+        const snippetText =
+          Array.isArray(snippets) && snippets[0] && typeof snippets[0] === "object"
+            ? runsText(
+                (snippets[0] as Record<string, unknown>).snippetText,
+              )
+            : "";
         out.push({
           videoId,
           videoTitle: runsText(v.title),
+          description: snippetText || runsText(v.descriptionSnippet),
           channel:
             runsText(v.ownerText) ||
             runsText(v.longBylineText) ||
@@ -644,6 +711,8 @@ const ARTIST_ALIASES: string[][] = [
   ["탑", "T.O.P"], ["싸이", "PSY"], ["현아", "HyunA"], ["청하", "CHUNG HA"], ["선미", "SUNMI"],
   ["화사", "HWASA"], ["제시", "Jessi"], ["비", "Rain"], ["보아", "BoA"], ["태연", "Taeyeon"],
   ["백예린", "Yerin Baek"], ["백아연", "Baek A Yeon"], ["이하이", "LeeHi"], ["헤이즈", "Heize"],
+  ["비비", "BIBI"], ["이영지", "Lee Young Ji"], ["정국", "Jung Kook"], ["지민", "Jimin"],
+  ["제니", "JENNIE"], ["지수", "JISOO"],
   ["크러쉬", "Crush"], ["지코", "ZICO"], ["딘", "DEAN"], ["로꼬", "LOCO"], ["그레이", "Gray"],
   ["에픽하이", "EPIK HIGH"], ["다이나믹듀오", "Dynamic Duo"], ["리쌍", "Leessang"],
   ["윤미래", "Yoonmirae"], ["비와이", "BewhY"], ["창모", "CHANGMO"], ["우원재", "Woo Won Jae"],
@@ -1023,6 +1092,11 @@ function scoreOfficialCandidate(
   if (nonOfficialReason(`${raw.videoTitle} ${raw.channel}`, { title, artist })) {
     return null;
   }
+  // 설명 첫머리에 반주·노래방·Inst. 표기가 있으면 제목·채널이
+  // 공식처럼 보여도 제외한다(ZZang KARAOKE 쌍둥이 실측).
+  if (descriptionBackingReason(raw.description, { title, artist })) {
+    return null;
+  }
   // 일본어 버전 등 번역 버전은 공식 채널이어도 원곡이 아니다.
   if (
     translatedVersionReason(`${raw.videoTitle} ${raw.channel}`, {
@@ -1072,8 +1146,12 @@ function scoreOfficialCandidate(
   // "Release - Topic" 같은 유통 채널만 예외로, 제목 정확 일치와
   // 다른 후보 길이 corroboration으로 살린다(봄날 실측).
   if (isTopic && !channelMatch && !match.genericTopicChannel) return null;
-  const topicVerified =
-    isTopic && (channelMatch || (match.genericTopicChannel && artistInTitle));
+  // 일반명 유통 Topic(Release - Topic 등)은 제목에 가수 이름이
+  // 적혀 있어도 확인된 Topic으로 보지 않는다. "(By YOUNHA(윤하))"
+  // 같은 표기는 노래방 음원 배포 관행이기도 해(비밀번호 486
+  // 실측) 가수 증거로 삼으면 반주 쌍둥이가 정식 음원 가점을
+  // 받는다. 가수명 Topic 채널만 확인된 것으로 본다.
+  const topicVerified = isTopic && channelMatch;
   // 아티스트 인증 채널이어도 다른 가수의 커버일 수 있다(실측:
   // 선우정아 도망가자에 로이킴 채널, 요네즈 켄시 Lemon에 강나미
   // 채널 커버가 제목 속 원가수 이름만으로 섞였다). 아티스트
@@ -1166,6 +1244,8 @@ function scoreOfficialCandidate(
     isProgramEvent,
     plainExactTitle,
     artistEvidence,
+    genericTopic: match.genericTopicChannel,
+    channelMatch,
   };
 }
 
@@ -1214,6 +1294,7 @@ async function fetchSearchVideos(query: string): Promise<RawVideo[]> {
           videoId: id,
           videoTitle: body.title,
           channel: body.author_name ?? "",
+          description: "",
           durationSec: null,
           artistBadge: false,
           verifiedBadge: false,
@@ -1225,6 +1306,34 @@ async function fetchSearchVideos(query: string): Promise<RawVideo[]> {
     }),
   );
   return checked.filter((v): v is RawVideo => v !== null);
+}
+
+// 일반명 Topic 후보의 영상 설명을 직접 읽는다. 검색 스니펫은
+// 잘릴 수 있어, 제목에 표기 없는 반주·노래방 음원(ZZang
+// KARAOKE 쌍둥이 실측)은 설명 첫머리에서만 드러난다. 실패하면
+// 빈 문자열을 돌려 후보를 그대로 둔다(쌍둥이 강등이 뒤를 받친다).
+async function fetchWatchDescription(videoId: string): Promise<string> {
+  try {
+    const res = await fetch(
+      `https://www.youtube.com/watch?v=${videoId}&hl=ko`,
+      {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
+          "Accept-Language": "ko-KR,ko;q=0.9",
+          Cookie: "CONSENT=YES+cb; SOCS=CAI",
+        },
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    if (!res.ok) return "";
+    const html = await res.text();
+    const m = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
+    if (!m?.[1]) return "";
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return "";
+  }
 }
 
 // 공식 음원 후보만 정식 발매 음원 우선 순으로 돌려준다. 후보가
@@ -1263,6 +1372,7 @@ async function resolveYouTube(
     ]),
   ];
   const byId = new Map<string, VideoCandidate>();
+  const descriptionCheckedIds = new Set<string>();
   let firstBatchSent = false;
   // 별칭 쿼리가 끼어 Topic 검색이 뒤로 밀렸으므로, MV만 잡힌
   // 상태에서는 마지막 Topic 검색까지 보고 나서야 끊는다(봄날
@@ -1375,8 +1485,30 @@ async function resolveYouTube(
       clusterSec ??
       median(durationsOf(all));
     const audioGradeExists = all.some(isAudioGrade);
+    // 제목·채널·길이가 똑같은 쌍둥이 후보(일반명 Topic)는 하나가
+    // 표기 없는 Inst./노래방 음원일 수 있다(비밀번호 486 실측:
+    // Release - Topic 230초 쌍둥이 2개가 모두 ZZang KARAOKE
+    // 음원이었다). 가수 본인 공식 채널·확인된 Topic 후보가 따로
+    // 있으면 쌍둥이들을 그 아래로 강등한다.
+    const twinGroups = new Map<string, VideoCandidate[]>();
+    for (const c of all) {
+      if (!c.genericTopic || c.durationSec === null) continue;
+      const key = `${matchNormText(c.videoTitle)}|${matchNormText(c.channel)}|${c.durationSec}`;
+      twinGroups.set(key, [...(twinGroups.get(key) ?? []), c]);
+    }
+    const hasTrustedAlternative = all.some(
+      (c) => c.channelMatch || (c.isTopic && c.topicVerified),
+    );
+    const suspectTwinIds = new Set<string>(
+      hasTrustedAlternative
+        ? [...twinGroups.values()]
+            .filter((group) => group.length >= 2)
+            .flatMap((group) => group.map((c) => c.videoId))
+        : [],
+    );
     const adjusted = all.map((c) => {
       let score = c.score;
+      if (suspectTwinIds.has(c.videoId)) score -= 180;
       if (referenceSec !== null && c.durationSec !== null) {
         const diff = c.durationSec - referenceSec;
         if (Math.abs(diff) <= 3) score += 50;
@@ -1420,7 +1552,9 @@ async function resolveYouTube(
         );
       const tier = c.isProgramEvent
         ? 6
-        : withinTopicReference && isAudioGrade(c) && !c.isMv
+        : suspectTwinIds.has(c.videoId)
+          ? 5
+          : withinTopicReference && isAudioGrade(c) && !c.isMv
           ? 0
           : withinTopicReference && !c.isMv
             ? 1
@@ -1475,6 +1609,26 @@ async function resolveYouTube(
           byId.set(candidate.videoId, candidate);
         }
       });
+    }
+    // 일반명 Topic 후보는 설명까지 확인해 반주·노래방 음원이면
+    // 후보에서 뺀다. 첫 배치(다운로드 시작) 전에 판단해야
+    // 반주 음원이 먼저 다운로드돼 나가지 않는다.
+    const uncheckedGeneric = [...byId.values()].filter(
+      (c) => c.genericTopic && !descriptionCheckedIds.has(c.videoId),
+    );
+    if (uncheckedGeneric.length > 0) {
+      await Promise.all(
+        uncheckedGeneric.slice(0, 6).map(async (c) => {
+          descriptionCheckedIds.add(c.videoId);
+          const description = await fetchWatchDescription(c.videoId);
+          if (
+            description &&
+            descriptionBackingReason(description, { title, artist })
+          ) {
+            byId.delete(c.videoId);
+          }
+        }),
+      );
     }
     const batch = sorted();
     if (!firstBatchSent && batch.length > 0) {
@@ -1906,15 +2060,6 @@ function mentionsSongTitle(
   return title.length >= 2 && haystack.includes(title);
 }
 
-function mentionsArtist(
-  text: string,
-  song: { title: string; artist: string },
-): boolean {
-  const haystack = normalizeSongPart(text);
-  const artist = normalizeSongPart(song.artist);
-  return artist.length >= 2 && haystack.includes(artist);
-}
-
 // 최근 재생 목록을 중복 제거해 최신순으로 돌려준다. 같은 곡을
 // 신청으로 다시 틀면 가장 최근 자리로 올라온다.
 async function loadRecentPlayed(
@@ -2008,6 +2153,40 @@ async function recentContext(ctx: Ctx, deviceId?: string, topic?: string | null)
     .slice(0, 6)
     .reverse()
     .map((r) => r.text.slice(0, 200));
+  // PD 채팅 맥락. 청취자 글과 PD 답장을 주고받은 순서 그대로
+  // 넘겨, PD가 앞 대화를 이어받아 생각하게 한다.
+  const chatTurns = rows
+    .filter((r) => r.role === "user" || r.role === "pd")
+    .slice(0, 10)
+    .reverse()
+    .map((r) => ({ id: r.id, role: r.role, text: r.text.slice(0, 300) }));
+  // PD 분류용 최근 DJ 멘트(최대 3개, 오래된 것부터). 직전 멘트가
+  // 퀴즈·질문을 던졌으면 청취자 채팅이 그 답일 수 있어, 멘트
+  // 맥락 없이 단어 하나짜리 답을 신청곡으로 오인하지 않게 한다.
+  // 선곡 프롬프트에는 넣지 않는다(직전 멘트 모방 방지). 이 기기
+  // 멘트가 없으면 다른 기기에서 만든 최근 멘트라도 맥락으로 쓴다.
+  const mentSource =
+    djRows.length > 0 ? djRows : allRows.filter((r) => r.role === "dj");
+  const recentMents = mentSource
+    .slice(0, 3)
+    .reverse()
+    .map((r) => ({
+      text: r.text.slice(0, 800),
+      songTitle: r.songTitle,
+      songArtist: r.songArtist,
+    }));
+  // 직전 멘트 이후의 채팅 교환(청취자+PD, 오래된 것부터 최대
+  // 6개). 다음 멘트 첫부분에서 퀴즈 답·채팅 흐름을 이어받을지
+  // 판단하는 재료다. 멘트 기록이 없으면 최근 교환을 그대로 쓴다.
+  const chatAfterLastMent: { role: string; text: string }[] = [];
+  for (const r of rows) {
+    if (r.role === "dj") break;
+    if (r.role === "user" || r.role === "pd") {
+      chatAfterLastMent.push({ role: r.role, text: r.text.slice(0, 300) });
+    }
+    if (chatAfterLastMent.length >= 6) break;
+  }
+  chatAfterLastMent.reverse();
   const recentTypes = djRows
     .map((r) => r.segmentType)
     .filter((t): t is string => !!t)
@@ -2043,6 +2222,9 @@ async function recentContext(ctx: Ctx, deviceId?: string, topic?: string | null)
     recentPlayed,
     recentSongs,
     userChat,
+    chatTurns,
+    recentMents,
+    chatAfterLastMent,
     recentTypes,
     lastCorner,
     forbiddenOpenings,
@@ -2054,6 +2236,25 @@ async function recentContext(ctx: Ctx, deviceId?: string, topic?: string | null)
 }
 
 type RecentContext = Awaited<ReturnType<typeof recentContext>>;
+
+// PD가 접수한 신청곡 대기열(이 기기 것만, 접수 순서대로).
+// 다음 멘트 구간이 맨 앞 신청곡을 이어 틀고, 실제로 공개될 때
+// 그 행이 done이 된다. 프리페치만 되고 버려진 구간은 접수곡을
+// 소비하지 않는다.
+type PendingRequestRow = typeof schema.pendingRequests.$inferSelect;
+
+async function loadPendingRequests(
+  ctx: Ctx,
+  deviceId?: string,
+): Promise<PendingRequestRow[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.pendingRequests)
+    .where(eq(schema.pendingRequests.status, "pending"))
+    .orderBy(asc(schema.pendingRequests.id));
+  return deviceId ? rows.filter((r) => r.deviceId === deviceId) : rows;
+}
 
 // 선곡 프롬프트용 최근 재생 목록. 최소 최근 50곡 안에서는 같은
 // 곡을 다시 고르지 않는 것이 규칙이라 목록을 통째로 보여준다.
@@ -2200,7 +2401,7 @@ const segmentSchema = z.object({
   playSong: z.boolean().default(true),
 });
 
-// 전곡 음원 다운로드(전곡 음원 방식). videoId 단위로 blob에 캐시해
+// 전곡 음원 다운로드(냥튜브 방식). videoId 단위로 blob에 캐시해
 // 같은 곡은 다시 받지 않는다. 실패하면 null — 클라이언트가
 // 30초 미리듣기/유튜브 임베드로 폴백한다.
 // 같은 곡을 프리페치와 클라이언트가 동시에 받으려 하면 한 번만 받는다.
@@ -2305,42 +2506,6 @@ type SongDownload = {
 
 // 영상 해결과 전곡 다운로드를 한 번에 건다. 첫 후보 배치가 나오는
 // 즉시 다운로드를 시작하고(전체 후보 조회 완료를 기다리지 않음),
-// 첫 배치 후보가 다 실패하면 뒤늦게 찾은 나머지 후보로 이어서 시도한다.
-function resolveAndDownload(
-  ctx: Ctx,
-  artist: string,
-  title: string,
-): {
-  videosPromise: Promise<{ videoId: string; videoTitle: string }[]>;
-  downloadPromise: Promise<SongDownload>;
-} {
-  let startDownload: (vs: { videoId: string; videoTitle: string }[]) => void =
-    () => undefined;
-  const firstBatch = new Promise<{ videoId: string; videoTitle: string }[]>(
-    (resolve) => {
-      startDownload = resolve;
-    },
-  );
-  const videosPromise = resolveYouTube(artist, title, (vs) =>
-    startDownload(vs),
-  );
-  // 첫 배치가 끝내 안 나오면(후보 0개) 전체 결과로라도 풀어 준다.
-  void videosPromise
-    .then((vs) => startDownload(vs))
-    .catch(() => startDownload([]));
-  const downloadPromise = (async (): Promise<SongDownload> => {
-    const first = await firstBatch;
-    const got = await downloadFirstCandidate(ctx, first);
-    if (got) return got;
-    const all = await videosPromise.catch(() => []);
-    const rest = all.filter(
-      (v) => !first.some((f) => f.videoId === v.videoId),
-    );
-    return downloadFirstCandidate(ctx, rest);
-  })();
-  return { videosPromise, downloadPromise };
-}
-
 // 다운로드가 구간 반환 뒤에 끝나도 기록 행에 전곡 음원을 붙여 둔다.
 // 안 붙이면 그 곡을 나중에 기록에서 다시 틀 때 songAudioUrl이 없어
 // 또 미리듣기부터 나가고, 잠시 뒤에야 전곡이 되는 일이 반복된다.
@@ -2529,11 +2694,13 @@ type PreparedSegment = {
 };
 const preparedSegmentCache = new Map<
   string,
-  { prepared: PreparedSegment; at: number }
+  // contextAt: 생성이 시작돼 맥락을 읽은 시각. 그 뒤에 채팅이
+  // 들어왔으면 준비분 멘트가 그 맥락을 모르므로 낡은 것으로 본다.
+  { prepared: PreparedSegment; at: number; contextAt: number }
 >();
 const segmentGenerationInFlight = new Map<
   string,
-  Promise<PreparedSegment>
+  { promise: Promise<PreparedSegment>; contextAt: number }
 >();
 const PREPARED_SEGMENT_TTL_MS = 15 * 60_000;
 
@@ -2543,6 +2710,10 @@ function preparedSegmentKey(args: {
   voice?: string;
   mentLength?: string;
   topic?: string | null;
+  // PD가 접수한 신청곡이 있으면 그 곡 구간만 준비분으로 인정한다.
+  // 접수 전에 만든 준비분·생성 중 구간을 신청곡 구간으로 착각해
+  // 돌려주면 신청곡이 한 곡 뒤로 밀린다.
+  pendingRequestId?: number | null;
 }): string {
   return [
     args.deviceId,
@@ -2550,6 +2721,7 @@ function preparedSegmentKey(args: {
     args.voice ?? "",
     args.mentLength ?? "normal",
     args.topic ?? "",
+    args.pendingRequestId ? `req:${args.pendingRequestId}` : "",
   ].join("|");
 }
 
@@ -2575,6 +2747,9 @@ async function makeSegment(
     deviceId?: string;
     topic?: string | null;
     avoidSongs?: string[];
+    // 신청곡 공식 음원을 끝내 못 찾아 접수곡을 접은 뒤, 같은
+    // 호출에서 일반 선곡으로 이어갈 때만 쓴다.
+    skipPendingRequest?: boolean;
   },
 ): Promise<{
   segment: z.infer<typeof segmentSchema>;
@@ -2584,29 +2759,60 @@ async function makeSegment(
   const rc = await recentContext(ctx, args.deviceId, args.topic);
   const hour = args.hour ?? new Date().getHours();
   const corner = cornerForHour(hour);
-  const segType = chooseSegmentType(rc, corner.label);
+  // PD가 접수한 신청곡이 대기 중이면 이번 구간은 그 곡이다.
+  // 지금 곡을 끊지 않고 다음 멘트에서 이어지는 것이 접수 약속이다.
+  const pendingRequest = args.skipPendingRequest
+    ? null
+    : ((await loadPendingRequests(ctx, args.deviceId))[0] ?? null);
+  const segType = pendingRequest
+    ? "request"
+    : chooseSegmentType(rc, corner.label);
   const length = args.mentLength ?? "normal";
   const genre = args.genre ?? "mix";
   const contextLines = [
     `시간대 코너: 「${corner.label}」 — ${corner.guide} (시각 자체는 말하지 않는다)`,
-    `이번 구간 타입: ${SEGMENT_TYPES[segType].label}. ${SEGMENT_TYPES[segType].guide}`,
+    pendingRequest
+      ? `이번 구간 타입: 신청곡. 청취자가 채팅으로 신청해 PD가 접수한 곡이다: ${pendingRequest.artist} - ${pendingRequest.title}. 이번 구간 곡은 반드시 이 곡이며 다른 곡으로 바꾸지 않는다. PD가 채팅에서 이미 접수 안내를 했으니 접수 안내를 반복하지 말고, 신청곡이 지금 이어진다는 것을 한 번만 자연스럽게 언급한 뒤 곡 소개로 넘어가라.`
+      : `이번 구간 타입: ${SEGMENT_TYPES[segType as SegmentType].label}. ${SEGMENT_TYPES[segType as SegmentType].guide}`,
     `멘트 길이: ${MENT_LENGTH_GUIDE[length]}`,
     rc.topic
-      ? `★ 현재 방송 주제(청취자가 잡아준 방향): "${rc.topic}". 청취자가 바꾸거나 해제할 때까지 모든 곡은 반드시 이 주제 안에서 골라라. 장르 지시·시간대 코너·취향 메모리·최근 청취자 말과 충돌하면 주제가 우선이다. 주제에서 벗어난 곡은 고르지 마라. 같은 곡 반복은 피하되 주제 안에서는 폭넓게 골라라. 멘트에서 주제를 매번 선언하지는 말고 가끔 자연스럽게 이어가라.${
+      ? pendingRequest
+        ? `현재 방송 주제: "${rc.topic}". 단, 이번 한 곡은 청취자 신청곡이라 주제 밖이어도 신청을 우선한다. 신청곡 다음 구간부터 다시 주제를 따른다. 멘트에서 주제를 선언하지는 마라.`
+        : `★ 현재 방송 주제(청취자가 잡아준 방향): "${rc.topic}". 청취자가 바꾸거나 해제할 때까지 모든 곡은 반드시 이 주제 안에서 골라라. 장르 지시·시간대 코너·취향 메모리·최근 청취자 말과 충돌하면 주제가 우선이다. 주제에서 벗어난 곡은 고르지 마라. 같은 곡 반복은 피하되 주제 안에서는 폭넓게 골라라. 멘트에서 주제를 매번 선언하지는 말고 가끔 자연스럽게 이어가라.${
           /히스토리|역사|연대기|디스코그래피/.test(rc.topic)
             ? " 이 주제는 가수 히스토리를 따라가는 방송이다. 그 가수의 곡만 고르고, 데뷔 초기부터 최근까지 시대 흐름이 이어지게 순서를 잡아라. 멘트에서는 그 시기 이야기로 곡을 소개해라."
             : ""
         }`
       : "",
-    rc.recentPlayed.length
-      ? recentPlayedPrompt(rc)
-      : "아직 튼 곡이 없다. 방송 오프닝으로 시작해라.",
-    args.avoidSongs?.length
+    pendingRequest
+      ? "신청곡은 최근 재생 목록에 있어도 청취자가 직접 신청한 곡이라 그대로 튼다."
+      : rc.recentPlayed.length
+        ? recentPlayedPrompt(rc)
+        : "아직 튼 곡이 없다. 방송 오프닝으로 시작해라.",
+    !pendingRequest && args.avoidSongs?.length
       ? `지금 재생 중이거나 준비 중인 곡(겹치지 마라): ${args.avoidSongs.join(" / ")}`
       : "",
     rc.userChat.length
       ? `청취자가 최근에 한 말:
 ${rc.userChat.map((t) => `- ${t}`).join("\n")}`
+      : "",
+    rc.recentMents.length
+      ? `최근 DJ 멘트 맥락(오래된 것부터, 마지막이 직전 멘트). 이어갈 주제·질문·퀴즈 출제 여부를 파악하는 재료로만 쓰고, 문장을 그대로 베끼거나 같은 도입구·문장 틀을 반복하지 마라:
+${rc.recentMents
+  .map(
+    (m, i) =>
+      `${i + 1}. ${m.songArtist || m.songTitle ? `(${m.songArtist ?? ""} - ${m.songTitle ?? ""}) ` : ""}${m.text.slice(0, 500)}`,
+  )
+  .join("\n")}`
+      : "",
+    rc.chatAfterLastMent.length
+      ? `직전 멘트 이후 채팅 교환(오래된 것부터):
+${rc.chatAfterLastMent
+  .map((t) => `${t.role === "pd" ? "PD" : "청취자"}: ${t.text}`)
+  .join("\n")}`
+      : "",
+    rc.recentMents.length || rc.chatAfterLastMent.length
+      ? "멘트 첫부분 연결: 이어갈 내용이 실제로 있을 때만 첫부분에 자연스러운 연결 한 문장(최대 두 문장)을 넣어 시작해라. 직전 멘트가 퀴즈·질문을 던졌고 채팅으로 답이 왔으면 정답/오답 반응으로 열고, 청취자 채팅과 PD 답장 흐름이 있으면 그 반응을 짧게 받아 이어가고, 직전 곡·멘트 주제와 이번 곡이 연결되면 그 연결을 짚어라. 이어갈 게 없으면 억지로 콜백을 만들지 말고 평소대로 시작해라. PD가 채팅에서 이미 한 신청곡 접수 안내·주제 고정을 멘트 첫부분에서 중복 반복하지 마라."
       : "",
     rc.tasteNotes.length
       ? `청취자 취향 메모리(선곡에 가끔 반영하되 매번 언급하지 마라): ${rc.tasteNotes.join(" / ")}`
@@ -2614,9 +2820,11 @@ ${rc.userChat.map((t) => `- ${t}`).join("\n")}`
     rc.savedSongs.length
       ? `청취자가 저장한 곡(취향 참고): ${rc.savedSongs.join(" / ")}`
       : "",
-    rc.topic
-      ? `장르 지시(방송 주제와 충돌하면 무시해라): ${GENRE_GUIDE[genre]}`
-      : `장르 지시: ${GENRE_GUIDE[genre]}`,
+    pendingRequest
+      ? "장르 지시는 신청곡 한 곡에는 적용하지 않는다."
+      : rc.topic
+        ? `장르 지시(방송 주제와 충돌하면 무시해라): ${GENRE_GUIDE[genre]}`
+        : `장르 지시: ${GENRE_GUIDE[genre]}`,
     `금지어(절대 쓰지 마라): ${BANNED_WORDS.join(", ")}`,
     rc.frequentWords.length
       ? `최근 멘트에서 자주 쓴 단어(이번엔 쓰지 마라): ${rc.frequentWords.join(", ")}`
@@ -2631,8 +2839,34 @@ ${rc.userChat.map((t) => `- ${t}`).join("\n")}`
   // 다시 고르게 한다. 힌트로 청취자가 직접 찍은 곡만 예외다.
   const avoidEntries = (args.avoidSongs ?? []).map(parseSongLabel);
   const rejectedSongs: string[] = [];
-  const pickOnce = () =>
-    ctx.inference.complete(
+  const pickOnce = async (): Promise<{
+    ment: string;
+    songTitle: string;
+    songArtist: string;
+  }> => {
+    // 신청곡 구간은 곡이 이미 정해져 있어 멘트만 만든다. 모델이
+    // 다른 곡을 골라 접수 약속이 깨지는 일을 구조로 막는다.
+    if (pendingRequest) {
+      const { ment } = await ctx.inference.complete(
+        [
+          ...contextLines,
+          `신청곡 ${pendingRequest.artist} - ${pendingRequest.title}를 소개하는 멘트만 써라. 곡 제목과 가수를 멘트에 언급해라.`,
+        ].join("\n\n"),
+        {
+          system: DJ_PERSONA,
+          schema: z.object({
+            ment: z.string().describe("DJ 멘트, 신청곡 제목과 가수 언급 포함"),
+          }),
+          timeout_secs: 30,
+        },
+      );
+      return {
+        ment,
+        songTitle: pendingRequest.title,
+        songArtist: pendingRequest.artist,
+      };
+    }
+    return ctx.inference.complete(
       [
         ...contextLines,
         rejectedSongs.length
@@ -2652,6 +2886,7 @@ ${rc.userChat.map((t) => `- ${t}`).join("\n")}`
         timeout_secs: 30,
       },
     );
+  };
   let picked = await pickOnce();
   let videos: VideoCandidate[] = [];
   // 재선곡을 거듭해 생성이 앱 결과 확인 시간을 넘기면 완성돼도
@@ -2670,7 +2905,9 @@ ${rc.userChat.map((t) => `- ${t}`).join("\n")}`
     const duplicate =
       findDuplicateSong(candidate, rc.recentPlayed) ||
       findDuplicateSong(candidate, avoidEntries);
-    const explicitHint = !!args.hint && mentionsSongTitle(args.hint, candidate);
+    const explicitHint =
+      !!pendingRequest ||
+      (!!args.hint && mentionsSongTitle(args.hint, candidate));
     if (duplicate && !explicitHint) {
       // 마지막 재선곡까지 검사한다. 그래도 최근 50곡과 겹치면
       // 같은 곡을 트는 대신 실패로 돌려 다시 시도하게 한다.
@@ -2690,6 +2927,30 @@ ${rc.userChat.map((t) => `- ${t}`).join("\n")}`
     // 미리듣기만 있는 곡도 방송에서는 건너뛴다(전곡이 방송의 기본).
     videos = await resolveYouTube(picked.songArtist, picked.songTitle);
     if (videos.length > 0) break;
+    if (pendingRequest) {
+      // 접수 때 공식 음원을 확인한 곡이라 한 번은 다시 조회한다.
+      // 그래도 없으면 비공식 영상으로 대신 틀지 않고 접수를 접고,
+      // PD가 채팅으로 알린 뒤 일반 선곡으로 이어간다. 접수를
+      // 남겨 두면 매 구간 같은 곡에서 막힌다.
+      if (attempt < 1) continue;
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.pendingRequests)
+        .set({ status: "failed" })
+        .where(eq(schema.pendingRequests.id, pendingRequest.id))
+        .catch(() => undefined);
+      await db
+        .insert(schema.messages)
+        .values({
+          role: "pd",
+          text: `접수한 ${pendingRequest.artist} - ${pendingRequest.title} 공식 음원을 찾지 못해 이 곡은 건너뛰고 다음 곡으로 이어갈게요.`,
+          segmentType: "pd-chat",
+          deviceId: args.deviceId ?? null,
+        })
+        .catch(() => undefined);
+      ctx.invalidateQueries();
+      return makeSegment(ctx, { ...args, skipPendingRequest: true });
+    }
     if (attempt === 3) {
       throw new Error(
         "공식 음원이 있는 곡을 고르지 못했어요. 잠시 후 다시 시도해 주세요.",
@@ -2843,6 +3104,25 @@ async function insertDj(
         source: seg.segmentType === "request" ? "request" : "broadcast",
         deviceId,
       }).catch(() => undefined);
+      // PD 접수 신청곡이 실제로 공개된 시점에 대기열에서 뺀다.
+      // 프리페치만 되고 버려진 구간은 여기 오지 않으므로 접수가
+      // 사라지지 않고 다음 구간에서 다시 이어진다.
+      const pending = await loadPendingRequests(ctx, deviceId).catch(
+        () => [] as PendingRequestRow[],
+      );
+      const consumed = pending.find((p) =>
+        isSameSong(
+          { title: seg.songTitle, artist: seg.songArtist },
+          { title: p.title, artist: p.artist },
+        ),
+      );
+      if (consumed) {
+        await db
+          .update(schema.pendingRequests)
+          .set({ status: "done" })
+          .where(eq(schema.pendingRequests.id, consumed.id))
+          .catch(() => undefined);
+      }
     }
     ctx.invalidateQueries();
     return toMessage(ctx, row);
@@ -2958,54 +3238,149 @@ async function fetchLrclib(params: Record<string, string>): Promise<LrclibTrack[
   return Array.isArray(data) ? (data as LrclibTrack[]) : [];
 }
 
-// 요청한 곡과 후보가 같은 곡인지 점수화한다. 제목 표기가
-// "Through the Night (밤편지)"처럼 병기된 경우 원문 포함으로도 본다.
-function scoreLrclibTrack(
+// 제목·가수 표기의 핵심 형태들(정규화). 괄호 병기
+// ("Bam Yang Gang (밤양갱)", "IU (아이유)")는 안팎을 각각 핵심
+// 표기로 보고, 대시·슬래시 병기("밤양갱 - Bam Yang Gang")도
+// 나눈다. 연도·표식만 든 조각은 핵심 표기로 보지 않는다.
+const LYRICS_MARKER_NORMS = new Set([
+  "official", "audio", "video", "mv", "lyric", "lyrics", "officialaudio",
+  "officialvideo", "officialmv", "musicvideo", "lyricvideo", "inst",
+  "instrumental", "remix", "live", "ver", "version",
+]);
+
+function nameVariantNorms(value: string): string[] {
+  const bracketContents = [...value.matchAll(/\(([^)]*)\)|\[([^\]]*)\]/g)].map(
+    (m) => m[1] ?? m[2] ?? "",
+  );
+  const outside = value.replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
+  const fullNorm = matchNormText(value);
+  const norms: string[] = [];
+  const seen = new Set<string>();
+  for (const seed of [value, outside, ...bracketContents]) {
+    for (const part of seed.split(/\s[-–—]\s|[/·]/)) {
+      const norm = matchNormText(part);
+      if (!norm || seen.has(norm)) continue;
+      if (LYRICS_MARKER_NORMS.has(norm) || /^\d{4}$/.test(norm)) continue;
+      if (/^(feat|ft|featuring)/.test(norm)) continue;
+      // 한 글자 조각은 괄호·병기에서 우연히 겹치기 쉬워 전체
+      // 표기 자체일 때만 핵심으로 인정한다.
+      if (norm.length < 2 && norm !== fullNorm) continue;
+      seen.add(norm);
+      norms.push(norm);
+    }
+  }
+  return norms;
+}
+
+// 검색에 던질 제목 표기 변형(원문 그대로). 괄호 안팎을 각각
+// 변형으로 삼아 "밤양갱 (Bam Yang Gang)"이면 두 표기 모두로
+// 검색할 수 있게 한다.
+function titleNameVariants(title: string): string[] {
+  const bracketContents = [...title.matchAll(/\(([^)]*)\)|\[([^\]]*)\]/g)].map(
+    (m) => m[1] ?? m[2] ?? "",
+  );
+  const outside = title.replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
+  const variants: string[] = [];
+  const seen = new Set<string>();
+  for (const seed of [outside, ...bracketContents, title]) {
+    for (const part of seed.split(/\s[-–—]\s|[/·]/)) {
+      const trimmed = part.trim();
+      const norm = matchNormText(trimmed);
+      if (!trimmed || !norm || seen.has(norm)) continue;
+      if (LYRICS_MARKER_NORMS.has(norm) || /^\d{4}$/.test(norm)) continue;
+      if (/^(feat|ft|featuring)\b/i.test(trimmed)) continue;
+      seen.add(norm);
+      variants.push(trimmed);
+    }
+  }
+  return variants.length > 0 ? variants : [title];
+}
+
+interface EvaluatedLrclibTrack {
+  track: LrclibTrack;
+  score: number;
+  durationDiff: number | null;
+  acceptable: boolean;
+}
+
+// 요청한 곡과 후보가 같은 곡인지 판정한다. 가수는 한글↔영문
+// 별칭(비비=BIBI, 아이유=IU)과 괄호 병기를 모두 대조하고, 제목은
+// 괄호 안팎 핵심 표기가 하나라도 정확히 같으면 핵심 일치로 본다.
+// 가수가 맞지 않는 후보는 제목 핵심 일치 + 길이 ±10초 근접을
+// 둘 다 갖출 때만 받아들여 같은 제목의 딴 가수 곡을 막는다.
+function evaluateLrclibTrack(
   track: LrclibTrack,
   title: string,
   artist: string,
   durationSec: number | null,
-): number {
+): EvaluatedLrclibTrack | null {
   const trackTitle = track.trackName ?? "";
   const trackArtist = track.artistName ?? "";
-  const titleNorm = normalizeSongPart(title);
-  const artistNorm = normalizeSongPart(artist);
-  const trackTitleNorm = normalizeSongPart(trackTitle);
-  const trackArtistNorm = normalizeSongPart(trackArtist);
-  let score = 0;
-  if (titleNorm && trackTitleNorm === titleNorm) score += 50;
-  else if (
-    titleNorm &&
-    trackTitleNorm &&
-    (trackTitleNorm.includes(titleNorm) || titleNorm.includes(trackTitleNorm))
-  )
-    score += 30;
-  else if (title && trackTitle.includes(title)) score += 30;
-  else return -1;
-  if (artistNorm && trackArtistNorm === artistNorm) score += 40;
-  else if (
-    artistNorm &&
-    trackArtistNorm &&
-    (trackArtistNorm.includes(artistNorm) || artistNorm.includes(trackArtistNorm))
-  )
-    score += 25;
-  else if (artist && trackArtist.includes(artist)) score += 25;
+  const titleNorms = nameVariantNorms(title);
+  const trackTitleNorms = nameVariantNorms(trackTitle);
+  const titleCore = titleNorms.some((n) => trackTitleNorms.includes(n));
+  const titleIncludes =
+    !titleCore &&
+    titleNorms.some((n) =>
+      trackTitleNorms.some(
+        (m) =>
+          Math.min(n.length, m.length) >= 2 &&
+          (m.includes(n) || n.includes(m)),
+      ),
+    );
+  if (!titleCore && !titleIncludes) return null;
+  let score = titleCore ? 50 : 30;
+
+  const artistNorms = [
+    ...new Set([
+      ...artistNameVariants(artist).map((v) => matchNormText(v)),
+      ...nameVariantNorms(artist),
+    ]),
+  ].filter(Boolean);
+  const trackArtistNorms = [
+    ...new Set([
+      ...artistNameVariants(trackArtist).map((v) => matchNormText(v)),
+      ...nameVariantNorms(trackArtist),
+    ]),
+  ].filter(Boolean);
+  const artistExact = artistNorms.some((n) => trackArtistNorms.includes(n));
+  const artistIncludes =
+    !artistExact &&
+    artistNorms.some((n) =>
+      trackArtistNorms.some(
+        (m) =>
+          Math.min(n.length, m.length) >= 2 &&
+          (m.includes(n) || n.includes(m)),
+      ),
+    );
+  if (artistExact) score += 40;
+  else if (artistIncludes) score += 25;
+
   if (track.syncedLyrics) score += 8;
   if (track.plainLyrics) score += 4;
   // 한국어 원본 가사가 있으면 로마자·영역본보다 먼저 고른다.
   // 번역 과정을 거치지 않아 바로 뜨고 원문 그대로 보인다.
   if (track.plainLyrics && isMostlyKorean(track.plainLyrics)) score += 12;
+
+  let durationDiff: number | null = null;
   if (
     durationSec &&
     typeof track.duration === "number" &&
     track.duration > 0
   ) {
-    const diff = Math.abs(track.duration - durationSec);
-    if (diff <= 3) score += 10;
-    else if (diff <= 10) score += 5;
-    else if (diff > 45) score -= 15;
+    durationDiff = Math.abs(track.duration - durationSec);
+    if (durationDiff <= 3) score += 10;
+    else if (durationDiff <= 10) score += 5;
+    else if (durationDiff > 45) score -= 15;
   }
-  return score;
+
+  const hasLyrics = Boolean(track.syncedLyrics || track.plainLyrics);
+  const acceptable =
+    (hasLyrics || Boolean(track.instrumental)) &&
+    (artistExact || artistIncludes
+      ? score >= 55
+      : titleCore && durationDiff !== null && durationDiff <= 10);
+  return { track, score, durationDiff, acceptable };
 }
 
 function parseSyncedLyrics(synced: string): LyricLine[] {
@@ -3026,6 +3401,18 @@ function isMostlyKorean(text: string): boolean {
   return hangul / letters >= 0.1;
 }
 
+// 번역 필요 판정은 곡 단위가 아니라 줄 단위로 한다. 영어 위주에
+// 한국어 한 줄이 섞인 혼합 가사(My Universe)에서 곡 전체를
+// 한국어 곡으로 보고 번역을 통째로 건너뛰면 안 된다. 한글
+// 비중이 절반 미만인 줄만 외국어 줄로 보고 번역하고, 한국어
+// 줄은 원문만 표시한다.
+function lyricLineNeedsTranslation(text: string): boolean {
+  const letters = (text.match(/\p{L}/gu) ?? []).length;
+  if (letters === 0) return false;
+  const hangul = (text.match(/[가-힣]/g) ?? []).length;
+  return hangul / letters < 0.5;
+}
+
 // 외국어 가사를 한국어로 번역한다. 반복 후렴은 한 번만 번역해
 // 되돌려 붙이고(중복 제거), 남은 줄은 묶음으로 나눠 병렬 번역해
 // 한 번에 전부 번역할 때보다 훨씬 빨리 끝낸다. 원문 줄은 그대로
@@ -3038,7 +3425,15 @@ async function translateLyricLines(
   title: string,
   artist: string,
 ): Promise<LyricLine[] | null> {
-  const unique = [...new Set(lines.map((l) => l.text).filter((t) => t !== ""))];
+  // 외국어 줄만 번역한다. 한국어 줄은 번역 요청에 넣지 않아
+  // 원문 아래 중복 번역이 붙지 않고, 줄 인덱스도 어긋나지 않는다.
+  const unique = [
+    ...new Set(
+      lines
+        .map((l) => l.text)
+        .filter((t) => t !== "" && lyricLineNeedsTranslation(t)),
+    ),
+  ];
   if (unique.length === 0) return null;
   const CHUNK = 24;
   const chunks: string[][] = [];
@@ -3079,8 +3474,9 @@ async function translateLyricLines(
     return lines.map((line) => ({
       t: line.t,
       text: line.text,
-      translation:
-        line.text === "" ? null : (map.get(line.text) ?? line.text),
+      translation: lyricLineNeedsTranslation(line.text)
+        ? (map.get(line.text)?.trim() || line.text)
+        : null,
     }));
   } catch {
     return null;
@@ -3096,7 +3492,24 @@ async function loadLyrics(
 ): Promise<LyricsResult> {
   const cacheKey = songKeyOf(artist, title);
   const cached = lyricsCache.get(cacheKey);
-  if (cached) return cached;
+  // 못 찾은 결과(부정 캐시)는 재사용하지 않는다. 검색이 강화되거나
+  // LRCLIB에 가사가 새로 올라오면 다음 클릭에서 바로 다시 찾는다.
+  // 외국어 줄인데 번역이 없는 캐시(혼합 가사를 곡 단위로 보고
+  // 번역을 건너뛴 옛 결과)도 재사용하지 않고 다시 번역한다.
+  const cachedStaleUntranslated = cached?.lines.some(
+    (line) =>
+      line.text !== "" &&
+      lyricLineNeedsTranslation(line.text) &&
+      !line.translation,
+  );
+  if (
+    cached &&
+    (cached.found || cached.instrumental) &&
+    !cachedStaleUntranslated
+  ) {
+    return cached;
+  }
+  if (cached) lyricsCache.delete(cacheKey);
   // DB 캐시: 앱을 다시 열어도, 서버가 재시작돼도 바로 뜬다.
   try {
     const db = ctx.db<typeof schema>();
@@ -3121,7 +3534,20 @@ async function loadLyrics(
         row.translated === 1 &&
         cachedLines.some((line) => line.text !== "") &&
         !cachedLines.some((line) => line.translation);
-      if (!staleTranslatedOnly) {
+      // 가사 줄이 하나도 없는 행은 옛 부정 캐시(못 찾음·연주곡
+      // 판정)라 그대로 믿지 않고 다시 조회한다. 검색 강화로
+      // 찾을 수 있게 된 곡(밤양갱처럼 표기 불일치였던 곡)이
+      // 옛 판정에 막히지 않게 한다.
+      const staleNegative = !cachedLines.some((line) => line.text !== "");
+      // 외국어 줄 번역이 비어 있는 행은 혼합 가사 번역 skip으로
+      // 저장된 옛 캐시다. 다시 조회·번역해 덮는다(My Universe 포함).
+      const staleUntranslated = cachedLines.some(
+        (line) =>
+          line.text !== "" &&
+          lyricLineNeedsTranslation(line.text) &&
+          !line.translation,
+      );
+      if (!staleTranslatedOnly && !staleNegative && !staleUntranslated) {
         const result: LyricsResult = {
           found: !row.instrumental,
           title: row.title,
@@ -3144,8 +3570,10 @@ async function loadLyrics(
     // 번역 전 원문은 최종 캐시로 남기지 않는다. 다음 번역 요청이
     // 원문을 최종본으로 착각해 번역을 건너뛰면 안 된다.
     if (result.needsTranslation) return;
-    lyricsCache.set(cacheKey, result);
+    // 못 찾은 결과는 메모리에도 DB에도 캐시하지 않는다. 다음에
+    // 가사 버튼을 누르면 처음부터 다시 찾는다.
     if (!result.found && !result.instrumental) return;
+    lyricsCache.set(cacheKey, result);
     try {
       const db = ctx.db<typeof schema>();
       await db
@@ -3179,27 +3607,85 @@ async function loadLyrics(
     }
   };
 
-  // 제목·가수 검색과 합친 검색어를 동시에 던져 기다림을 줄인다.
-  const [byTrack, byQuery] = await Promise.all([
-    fetchLrclib({ track_name: title, artist_name: artist }).catch(
-      () => [] as LrclibTrack[],
-    ),
-    fetchLrclib({ q: `${artist} ${title}` }).catch(() => [] as LrclibTrack[]),
-  ]);
-  const tracks = [...byTrack, ...byQuery];
-  const bestRef: { current: { track: LrclibTrack; score: number } | null } = {
-    current: null,
-  };
-  const consider = (list: LrclibTrack[]) => {
-    for (const track of list) {
-      const score = scoreLrclibTrack(track, title, artist, durationSec);
-      if (score < 0) continue;
-      if (!bestRef.current || score > bestRef.current.score) {
-        bestRef.current = { track, score };
+  // 단계적 폴백 검색. LRCLIB 등록 표기가 방송 표기와 갈리는
+  // 경우가 많아(비비 밤양갱 → BIBI "Bam Yang Gang (밤양갱)") 한
+  // 번의 정확 조회만으로는 가사가 있어도 못 찾는다.
+  // ① 제목+가수 정확 조회와 합친 검색어
+  // ② 가수 별칭·괄호 병기 변형 × 제목 병기 변형 조합
+  // ③ 제목만으로 조회(판정에서 핵심 일치+길이 근접을 요구)
+  // 어느 단계든 받아들일 후보가 나오면 다음 단계는 던지지 않는다.
+  const seenQueries = new Set<string>();
+  const seenTracks = new Set<string>();
+  const bestRef: { current: EvaluatedLrclibTrack | null } = { current: null };
+  const runStage = async (queries: Record<string, string>[]) => {
+    const fresh = queries.filter((query) => {
+      const key = JSON.stringify(query);
+      if (seenQueries.has(key)) return false;
+      seenQueries.add(key);
+      return true;
+    });
+    if (fresh.length === 0) return;
+    const lists = await Promise.all(
+      fresh.map((query) =>
+        fetchLrclib(query).catch(() => [] as LrclibTrack[]),
+      ),
+    );
+    for (const candidate of lists.flat()) {
+      const key = [
+        candidate.trackName ?? "",
+        candidate.artistName ?? "",
+        candidate.duration ?? "",
+        candidate.syncedLyrics?.length ?? 0,
+        candidate.plainLyrics?.length ?? 0,
+      ].join("|");
+      if (seenTracks.has(key)) continue;
+      seenTracks.add(key);
+      const evaluated = evaluateLrclibTrack(
+        candidate,
+        title,
+        artist,
+        durationSec,
+      );
+      if (!evaluated?.acceptable) continue;
+      const best = bestRef.current;
+      if (
+        !best ||
+        evaluated.score > best.score ||
+        (evaluated.score === best.score &&
+          (evaluated.durationDiff ?? Number.POSITIVE_INFINITY) <
+            (best.durationDiff ?? Number.POSITIVE_INFINITY))
+      ) {
+        bestRef.current = evaluated;
       }
     }
   };
-  consider(tracks);
+
+  await runStage([
+    { track_name: title, artist_name: artist },
+    { q: `${artist} ${title}`.trim() },
+  ]);
+  if (!bestRef.current) {
+    const titleVariants = titleNameVariants(title);
+    const variantQueries: Record<string, string>[] = [];
+    for (const artistVariant of artistNameVariants(artist)) {
+      for (const titleVariant of titleVariants.slice(0, 2)) {
+        variantQueries.push({
+          track_name: titleVariant,
+          artist_name: artistVariant,
+        });
+      }
+    }
+    await runStage(variantQueries.slice(0, 8));
+  }
+  if (!bestRef.current) {
+    const titleVariants = titleNameVariants(title);
+    await runStage([
+      ...titleVariants.slice(0, 3).map((variant) => ({
+        track_name: variant,
+      })),
+      ...(titleVariants[0] ? [{ q: titleVariants[0] }] : []),
+    ]);
+  }
 
   const empty: LyricsResult = {
     found: false,
@@ -3213,8 +3699,8 @@ async function loadLyrics(
     error: null,
   };
   // 제목만 같고 가수가 전혀 다른 곡의 가사를 보여주지 않는다.
-  if (!bestRef.current || bestRef.current.score < 55) {
-    await saveCache(empty);
+  // 못 찾은 결과는 캐시하지 않아 다음 클릭에서 다시 찾는다.
+  if (!bestRef.current) {
     return empty;
   }
   const track = bestRef.current.track;
@@ -3242,8 +3728,9 @@ async function loadLyrics(
 
   let translated = false;
   let needsTranslation = false;
-  const joined = lines.map((line) => line.text).join("\n");
-  if (!isMostlyKorean(joined)) {
+  // 줄 단위 판정: 외국어 줄이 하나라도 있으면 그 줄들만 번역한다.
+  // 한국어만 있는 곡은 원문만, 혼합 가사는 외국어 줄만 교차 표시.
+  if (lines.some((line) => lyricLineNeedsTranslation(line.text))) {
     if (translate) {
       const ko = await translateLyricLines(ctx, lines, title, artist);
       if (ko) {
@@ -3411,7 +3898,7 @@ export const Actions = {
 
   getLyrics: defineAction({
     description:
-      "곡 가사를 LRCLIB에서 찾아 돌려준다. 한국어 가사는 그대로, 외국어 가사는 원문 줄마다 바로 아래 붙일 한국어 번역을 함께 준다. 화면 표시 전용이라 멘트 음성으로 읽지 않는다.",
+      "곡 가사를 LRCLIB에서 찾아 돌려준다. 한글·영문 가수 표기가 갈리면 별칭·병기 변형과 제목만 조회까지 단계적으로 폴백하고, 못 찾은 결과는 캐시하지 않는다. 한국어 가사는 그대로, 외국어 가사는 원문 줄마다 바로 아래 붙일 한국어 번역을 함께 준다. 화면 표시 전용이라 멘트 음성으로 읽지 않는다.",
     request: z.object({
       title: z.string().trim().min(1).max(200),
       artist: z.string().trim().max(200),
@@ -3622,6 +4109,11 @@ export const Actions = {
         voice: args.voice,
         mentLength: args.mentLength,
       }).catch(() => undefined);
+      // PD 접수 신청곡이 대기 중이면 그 곡 구간만 준비분으로
+      // 인정한다. 접수 전에 만든 준비분을 돌려주면 신청곡이
+      // 한 곡 뒤로 밀린다.
+      const pendingRequest =
+        (await loadPendingRequests(ctx, args.instanceId))[0] ?? null;
       // 힌트 없는 연속 재생 구간은 완성 캐시·진행 중 생성을 공유한다.
       // 프리페치가 결과 확인 시간을 넘겨 화면에서 오류로 끝났어도
       // 완성 구간이 남아 있어, 곡 종료 뒤 재확인이 곧바로 이어진다.
@@ -3633,7 +4125,28 @@ export const Actions = {
             voice: args.voice,
             mentLength: args.mentLength,
             topic,
+            pendingRequestId: pendingRequest?.id ?? null,
           });
+      // 이 기기의 가장 최근 채팅(청취자·PD) 시각. 준비분 생성이
+      // 시작된 뒤에 채팅이 들어왔으면 그 멘트는 퀴즈 답·채팅
+      // 흐름을 모른 채 나가므로, 준비분을 버리고 다시 만든다.
+      const db = ctx.db<typeof schema>();
+      const [latestChat] = await db
+        .select({ createdAt: schema.messages.createdAt })
+        .from(schema.messages)
+        .where(
+          and(
+            eq(schema.messages.deviceId, args.instanceId),
+            or(
+              eq(schema.messages.role, "user"),
+              eq(schema.messages.role, "pd"),
+            ),
+          ),
+        )
+        .orderBy(desc(schema.messages.id))
+        .limit(1)
+        .catch(() => []);
+      const latestChatAt = latestChat?.createdAt.getTime() ?? 0;
       let prepared: PreparedSegment | null = null;
       if (cacheKey) {
         const cached = preparedSegmentCache.get(cacheKey);
@@ -3641,15 +4154,27 @@ export const Actions = {
           const seg = cached.prepared.segment;
           const avoidEntries = (args.avoidSongs ?? []).map(parseSongLabel);
           const recentPlayed = await loadRecentPlayed(ctx);
-          const stale =
-            !!findDuplicateSong(
+          // 신청곡 구간은 최근 목록에 있어도 접수 약속이 우선이라
+          // 낡은 준비분으로 버리지 않는다. 단, 준비분이 접수곡이
+          // 아니면(접수 전 생성 잔재) 버리고 다시 만든다.
+          const isPendingSong =
+            !!pendingRequest &&
+            isSameSong(
               { title: seg.songTitle, artist: seg.songArtist },
-              avoidEntries,
-            ) ||
-            !!findDuplicateSong(
-              { title: seg.songTitle, artist: seg.songArtist },
-              recentPlayed,
+              { title: pendingRequest.title, artist: pendingRequest.artist },
             );
+          const stale =
+            latestChatAt > cached.contextAt ||
+            (pendingRequest
+              ? !isPendingSong
+              : !!findDuplicateSong(
+                  { title: seg.songTitle, artist: seg.songArtist },
+                  avoidEntries,
+                ) ||
+                !!findDuplicateSong(
+                  { title: seg.songTitle, artist: seg.songArtist },
+                  recentPlayed,
+                ));
           if (stale) {
             preparedSegmentCache.delete(cacheKey);
           } else {
@@ -3667,9 +4192,12 @@ export const Actions = {
         const running = cacheKey
           ? segmentGenerationInFlight.get(cacheKey)
           : undefined;
-        if (running) {
-          prepared = await running;
+        // 채팅 전에 시작된 생성에 붙으면 그 맥락을 모르는 멘트가
+        // 나간다. 그런 생성은 버리고 새 맥락으로 다시 만든다.
+        if (running && running.contextAt >= latestChatAt) {
+          prepared = await running.promise;
         } else {
+          const contextAt = Date.now();
           const generation = makeSegment(ctx, {
             localTime: args.localTime,
             hour: args.hour,
@@ -3685,17 +4213,23 @@ export const Actions = {
             downloadWaitMs: args.prefetch ? 8000 : 0,
           });
           if (cacheKey) {
-            segmentGenerationInFlight.set(cacheKey, generation);
+            const entry = { promise: generation, contextAt };
+            segmentGenerationInFlight.set(cacheKey, entry);
             void generation
               .then((done) => {
-                preparedSegmentCache.set(cacheKey, {
-                  prepared: done,
-                  at: Date.now(),
-                });
+                // 더 새 생성이 이미 시작됐으면 옛 완성분이 캐시를
+                // 덮지 않게 한다.
+                if (segmentGenerationInFlight.get(cacheKey) === entry) {
+                  preparedSegmentCache.set(cacheKey, {
+                    prepared: done,
+                    at: Date.now(),
+                    contextAt,
+                  });
+                }
               })
               .catch(() => undefined)
               .finally(() => {
-                if (segmentGenerationInFlight.get(cacheKey) === generation) {
+                if (segmentGenerationInFlight.get(cacheKey) === entry) {
                   segmentGenerationInFlight.delete(cacheKey);
                 }
               });
@@ -3772,7 +4306,7 @@ export const Actions = {
 
   sendChat: defineAction({
     description:
-      "청취자 채팅을 받아 DJ가 답한다. 신청곡이면 곡까지 골라 함께 돌려주고, 취향이 드러나면 취향 메모리에 쌓는다.",
+      "청취자 채팅을 PD가 읽고 분류해 채팅 피드에 답한다. 신청곡이면 접수해 다음 멘트 구간에 이어 틀고, 주제 방향이면 주제를 고정해 다음 멘트부터 반영하며, 일반 대화면 곡을 바꾸지 않고 내용에 답한다. 지금 재생 중인 곡·멘트는 끊지 않는다.",
     request: z.object({
       instanceId: z.string().min(1).max(80),
       label: z.string().min(1).max(30),
@@ -3784,23 +4318,32 @@ export const Actions = {
       genre: genreEnum.default("mix"),
       mentLength: mentLengthEnum.default("normal"),
       topic: z.string().trim().max(120).nullable().optional(),
+      // PD가 지금 상황을 알고 답하게 하는 현재 재생 상태.
+      broadcasting: z.boolean().default(false),
+      currentSongTitle: z.string().trim().max(200).nullable().optional(),
+      currentSongArtist: z.string().trim().max(200).nullable().optional(),
+      // 화면에 떠 있는 직전 멘트 본문. 기록에 아직 안 오른 임시
+      // 멘트(퀴즈 출제 직후 답하는 경우)도 PD 맥락에 들어가게
+      // 클라이언트가 함께 넘긴다.
+      recentMentText: z.string().trim().max(1000).nullable().optional(),
     }),
     response: z.object({
       status: z.enum(["ready", "already"]),
+      // PD가 글을 읽고 가른 대응 종류.
+      kind: z.enum(["request", "topic", "chat"]),
       userMessage: messageSchema,
-      djMessage: messageSchema,
-      segment: segmentSchema.nullable(),
-      playSong: z.boolean(),
-      altVideoIds: z.array(z.string()),
-      voiceError: z.string().nullable(),
-      songDownloadFailed: z.boolean(),
+      pdMessage: messageSchema,
+      // 접수된 신청곡(다음 멘트 구간에 이어진다). 접수 못 했으면 null.
+      queuedSong: z
+        .object({ title: z.string(), artist: z.string() })
+        .nullable(),
       topic: z.string().nullable(),
     }),
-    privileged: [voiceContracts.synthesizeVoice, voiceContracts.downloadSong],
+    privileged: [voiceContracts.downloadSong],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
 
-      // 같은 requestId 재시도는 사용자 메시지와 DJ 답장을 다시
+      // 같은 requestId 재시도는 사용자 메시지와 PD 답장을 다시
       // 만들지 않는다. 처리 중이면 끝날 때까지 기다려 같은 답장을 받는다.
       let userRow: MessageRow | undefined;
       const [existingUser] = await db
@@ -3816,42 +4359,30 @@ export const Actions = {
             .from(schema.chatRequests)
             .where(eq(schema.chatRequests.requestId, args.requestId));
           if (req?.status === "done" && req.djMessageId) {
-            const [djRow] = await db
+            const [pdRow] = await db
               .select()
               .from(schema.messages)
               .where(eq(schema.messages.id, req.djMessageId));
-            if (djRow) {
-              const segment: SegmentPayload = {
-                segmentKey: djRow.segmentKey ?? "",
-                ment: djRow.text,
-                songTitle: djRow.songTitle ?? "",
-                songArtist: djRow.songArtist ?? "",
-                videoId: djRow.videoId,
-                videoTitle: djRow.videoTitle,
-                altVideoIds: [],
-                audioBlobKey: djRow.audioBlobKey,
-                audioUrl: null,
-                voice: djRow.voice,
-                voiceError: null,
-                previewUrl: djRow.previewUrl,
-                artworkUrl: djRow.artworkUrl,
-                songAudioBlobKey: djRow.songAudioBlobKey,
-                songAudioUrl: null,
-                songDownloadFailed: false,
-                segmentType: djRow.segmentType,
-                corner: djRow.corner,
-                genre: djRow.genre,
-                playSong: !!djRow.songTitle,
-              };
+            if (pdRow) {
+              const [queued] = await db
+                .select()
+                .from(schema.pendingRequests)
+                .where(
+                  eq(schema.pendingRequests.sourceRequestId, args.requestId),
+                );
               return {
                 status: "already" as const,
+                kind:
+                  pdRow.segmentType === "pd-request"
+                    ? ("request" as const)
+                    : pdRow.segmentType?.startsWith("pd-topic")
+                      ? ("topic" as const)
+                      : ("chat" as const),
                 userMessage: await toMessage(ctx, existingUser),
-                djMessage: await toMessage(ctx, djRow),
-                segment: await refreshSegmentUrls(ctx, segment),
-                playSong: !!djRow.songTitle,
-                altVideoIds: [],
-                voiceError: null,
-                songDownloadFailed: false,
+                pdMessage: await toMessage(ctx, pdRow),
+                queuedSong: queued
+                  ? { title: queued.title, artist: queued.artist }
+                  : null,
                 topic: args.topic ?? (await loadCriteria(ctx)).topic,
               };
             }
@@ -3864,7 +4395,7 @@ export const Actions = {
           .from(schema.chatRequests)
           .where(eq(schema.chatRequests.requestId, args.requestId));
         if (req && req.status !== "failed") {
-          throw new Error("DJ 답장을 아직 처리 중이에요. 잠시 후 다시 확인해 주세요.");
+          throw new Error("PD 답장을 아직 처리 중이에요. 잠시 후 다시 확인해 주세요.");
         }
         if (req) {
           await db
@@ -3913,227 +4444,259 @@ export const Actions = {
         }
       }
       if (!userRow) throw new Error("메시지 저장에 실패했어요.");
+      const currentUserId = userRow.id;
       ctx.invalidateQueries();
 
       try {
         return await (async () => {
-
-      // 기기 쪽 주제가 비어 있으면(앱 재시작 등) 서버에 저장된
-      // 마지막 선곡 기준을 이어받는다.
-      const storedCriteria = await loadCriteria(ctx);
-      const incomingTopic = args.topic ?? storedCriteria.topic;
-      const rc = await recentContext(ctx, args.instanceId, incomingTopic);
-      const corner = cornerForHour(args.hour ?? new Date().getHours());
-      const rejectedSongs: string[] = [];
-      const askChat = () =>
-        ctx.inference.complete(
-        [
-          `시간대 코너: 「${corner.label}」 (시각 자체는 말하지 않는다)`,
-          `멘트 길이: ${MENT_LENGTH_GUIDE[args.mentLength]}`,
-          recentPlayedPrompt(rc),
-          rejectedSongs.length
-            ? `방금 고른 곡(${rejectedSongs.join(" / ")})은 최근 50곡 안에 있어 버렸다. 청취자가 그 곡을 직접 신청한 게 아니면 최근 목록과 겹치지 않는 다른 곡으로 답해라.`
-            : "",
-          rc.tasteNotes.length
-            ? `청취자 취향 메모리: ${rc.tasteNotes.join(" / ")}`
-            : "",
-          rc.topic
-            ? `현재 방송 주제(청취자가 잡아준 방향, 해제 전까지 유지 중): "${rc.topic}". 곡을 고른다면 반드시 이 주제 안에서 골라라.`
-            : "현재 방송 주제: 없음.",
-          `현재 장르 지시(신청곡이 없을 때만 따른다): ${GENRE_GUIDE[args.genre]}`,
-          `금지어(절대 쓰지 마라): ${BANNED_WORDS.join(", ")}`,
-          rc.frequentWords.length
-            ? `최근 멘트에서 자주 쓴 단어(이번엔 쓰지 마라): ${rc.frequentWords.join(", ")}`
-            : "",
-          `청취자가 방금 보낸 메시지: "${args.text}"`,
-          "DJ로서 답해라. 신청곡이거나 곡을 틀어달라는 뜻이면 playSong=true로 하고 그 곡(또는 어울리는 곡)을 골라 멘트에 소개까지 넣어라. 그냥 대화면 playSong=false, 곡 필드는 빈 문자열로 둬라.",
-          "explicitSongRequest: 청취자가 지금 고른 바로 그 곡을 제목으로 직접 찍어 신청했으면 true다. 가수 이름만 말했거나 분위기·장르·시대 같은 방향만 제시했으면 false다. false인 경우 최근 재생 목록의 곡은 고르지 마라.",
-          "청취자 메시지에서 앞으로 선곡에 쓸 취향(좋아하는 가수·장르·분위기, 싫어하는 것, 자주 듣는 상황)이 드러나면 tasteNote에 한 줄로 적어라. 없으면 빈 문자열. 이미 취향 메모리에 있는 내용이면 빈 문자열.",
-          "방송 주제 판단: 청취자가 테마·분위기·장르·시대·가수군 같은 방향을 제시하면(예: '비 오는 날 재즈로 쭉 가자', '90년대 발라드 위주로', '오늘은 시티팝 테마로', '잔잔한 노래들로 틀어줘') 앞으로 계속 이어갈 주제로 보고 topicDirective에 그 주제를 짧은 한 구로 적어라(예: '비 오는 날 듣는 재즈'). 가수 히스토리·역사를 따라 틀어달라는 요청(예: '빅뱅 히스토리와 함께 플레이', '아이유 역사 짚으면서 틀어줘')도 단곡 신청이 아니라 계속 이어갈 주제다. topicDirective에 '빅뱅 히스토리'처럼 적고, 그 가수의 곡을 시대 흐름 순으로 틀어라. 단, 곡명·가수를 찍은 단곡 신청이나 '하나만/한 곡만/이번만'이라고 명시한 경우는 주제가 아니니 빈 문자열로 둬라.",
-          "주제를 새로 잡았으면 playSong=true로 그 주제에 맞는 곡을 바로 틀고, 멘트에서 이 방향으로 계속 가겠다고 한 번만 자연스럽게 알려라. 멘트에서 계속 이어가겠다고 말했으면 topicDirective를 절대 비우지 마라. 주제는 tasteNote에 중복해서 적지 마라.",
-          "'주제 해제', '원래대로', '아무거나 틀어', '방향 풀어줘'처럼 주제를 풀라는 뜻이면 clearTopic=true로 하고 topicDirective는 빈 문자열로 둬라. 곡까지 틀어달라는 뜻이면 playSong=true로 자유롭게 골라라.",
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
-        {
-          system: DJ_PERSONA,
-          schema: z.object({
-            ment: z.string().describe("DJ 답장 멘트"),
-            playSong: z.boolean().describe("곡을 이어서 틀어야 하면 true"),
-            songTitle: z.string().describe("틀 곡 제목, 없으면 빈 문자열"),
-            songArtist: z.string().describe("가수 이름, 없으면 빈 문자열"),
-            explicitSongRequest: z
-              .boolean()
-              .describe("청취자가 이 곡을 제목으로 직접 찍어 신청했으면 true, 가수·방향만 제시했으면 false"),
-            tasteNote: z.string().describe("새로 알게 된 청취자 취향 한 줄, 없으면 빈 문자열"),
-            topicDirective: z
-              .string()
-              .describe("청취자가 잡아준 방송 주제 한 구, 없으면 빈 문자열"),
-            clearTopic: z.boolean().describe("방송 주제를 해제하라는 뜻이면 true"),
-          }),
-          timeout_secs: 40,
-        },
-        );
-      let reply = await askChat();
-      // 최근 50곡 중복 검사. 청취자가 곡 제목을 찍어 신청했거나
-      // 다시 틀어달라고 한 경우만 같은 곡을 허용한다. 가수 이름만
-      // 언급한 방향 제시는 예외가 아니다(제목 표기가 한글 음차라
-      // 문자열로 못 잡는 신청은 모델의 explicitSongRequest와
-      // 가수 언급이 함께 있을 때만 인정한다).
-      for (let attempt = 0; attempt < 4; attempt++) {
-        if (!reply.playSong || !reply.songTitle.trim()) break;
-        const candidate = { title: reply.songTitle, artist: reply.songArtist };
-        if (!findDuplicateSong(candidate, rc.recentPlayed)) break;
-        const explicitRequest =
-          mentionsSongTitle(args.text, candidate) ||
-          (reply.explicitSongRequest && mentionsArtist(args.text, candidate)) ||
-          /다시|한\s*번\s*더|또\s*(틀|들려|재생)/.test(args.text);
-        if (explicitRequest) break;
-        // 마지막 재선곡까지 검사한다. 그래도 겹치면 같은 곡을
-        // 트는 대신 실패로 돌려 다시 말하게 한다.
-        if (attempt === 3) {
-          throw new Error(
-            "최근 50곡과 겹치지 않는 곡을 고르지 못했어요. 다시 한 번 말씀해 주세요.",
+          // 기기 쪽 주제가 비어 있으면(앱 재시작 등) 서버에 저장된
+          // 마지막 선곡 기준을 이어받는다.
+          const storedCriteria = await loadCriteria(ctx);
+          const incomingTopic = args.topic ?? storedCriteria.topic;
+          const rc = await recentContext(ctx, args.instanceId, incomingTopic);
+          const corner = cornerForHour(args.hour ?? new Date().getHours());
+          const pendingQueue = await loadPendingRequests(
+            ctx,
+            args.instanceId,
           );
-        }
-        rejectedSongs.push(`${reply.songArtist} - ${reply.songTitle}`);
-        reply = await askChat();
-      }
-
-      // 방송 주제 저장: 새로 잡으면 교체, 해제하면 비운다. 이후 모든
-      // 구간(프리페치 포함)이 이 주제를 최우선으로 따른다. 모델이
-      // 지시를 비워도 명백한 방향 요청은 서버가 주제로 확정하고,
-      // 결과 기준을 서버에 저장해 앱을 다시 열어도 유지되게 한다.
-      let topic = rc.topic;
-      const directive = reply.topicDirective.trim().slice(0, 120);
-      if (directive) {
-        topic = directive;
-      } else if (reply.clearTopic) {
-        topic = null;
-      } else {
-        const fallback = deriveTopicFallback(args.text, reply.ment);
-        if (fallback) topic = fallback;
-      }
-      await saveCriteria(ctx, {
-        genre: args.genre,
-        topic,
-        voice: args.voice,
-        mentLength: args.mentLength,
-      }).catch(() => undefined);
-
-      // 취향 메모리 저장(중복이면 건너뜀)
-      const tasteNote = reply.tasteNote.trim().slice(0, 120);
-      if (tasteNote && !rc.tasteNotes.some((t) => t === tasteNote)) {
-        await db.insert(schema.tasteNotes).values({ note: tasteNote, source: "chat" });
-        ctx.invalidateQueries();
-      }
-
-      // 곡이 정해졌으면 영상 해결·미리듣기·전곡 다운로드를 멘트
-      // 재작성과 병렬로 지금 시작한다. 예전에는 채팅 경로에서 서버가
-      // 다운로드를 아예 시작하지 않아, 클라이언트가 답장을 받은 뒤
-      // 멘트 시작 시점에야 호출이 나갔다.
-      const wantSong = reply.playSong && !!reply.songTitle.trim();
-      // 첫 후보가 나오는 즉시 전곡 다운로드를 시작한다. 전체 후보
-      // 조회를 기다리면 신청곡 첫 재생이 미리듣기로 떨어지기 쉽다.
-      const { videosPromise, downloadPromise } = wantSong
-        ? resolveAndDownload(ctx, reply.songArtist, reply.songTitle)
-        : {
-            videosPromise: Promise.resolve(
-              [] as { videoId: string; videoTitle: string }[],
-            ),
-            downloadPromise: Promise.resolve<SongDownload>(null),
-          };
-      const previewPromise = wantSong
-        ? resolvePreview(reply.songArtist, reply.songTitle)
-        : Promise.resolve(null);
-      // 공식 후보 확인이 끝나야 멘트를 확정할 수 있다. 후보가 전부
-      // 비공식이면 배경음악·반주로 대신 틀지 않고, 멘트에서 그
-      // 곡을 건너뛴다고 알린 뒤 이전 곡으로 돌아간다. 전곡
-      // 다운로드는 첫 공식 후보가 나오는 즉시 이미 시작됐다.
-      const [videos, preview] = await Promise.all([
-        videosPromise,
-        previewPromise,
-      ]);
-      const first = videos[0];
-      const rest = videos.filter((v) => v.videoId !== first?.videoId);
-      const songPlayable = wantSong && (!!first || !!preview);
-
-      // 반복 차단 검사 후 필요하면 멘트만 다시 쓴다.
-      let ment = reply.ment;
-      const problems = mentViolations(ment, {
-        length: args.mentLength,
-        forbiddenOpenings: rc.forbiddenOpenings,
-      });
-      if (problems.length > 0) {
-        try {
-          const rewritten = await ctx.inference.complete(
-            `청취자 메시지: "${args.text}"\n방금 쓴 답장: "${ment}"\n문제: ${problems.join(", ")}. 금지어: ${BANNED_WORDS.join(", ")}. 문제를 고쳐 답장만 다시 써라. 곡 소개가 있었다면 유지해라.`,
+          const history = rc.chatTurns.filter((t) => t.id !== currentUserId);
+          // 최근 멘트 맥락(최대 3개). 클라이언트가 넘긴 화면 속
+          // 직전 멘트가 기록보다 최신이면 맨 뒤에 붙인다.
+          const mentContext = [...rc.recentMents];
+          const clientMent = args.recentMentText?.trim();
+          if (
+            clientMent &&
+            !mentContext.some((m) => m.text.startsWith(clientMent.slice(0, 40)))
+          ) {
+            mentContext.push({
+              text: clientMent.slice(0, 800),
+              songTitle: args.currentSongTitle ?? null,
+              songArtist: args.currentSongArtist ?? null,
+            });
+          }
+          const lastMentText = mentContext[mentContext.length - 1]?.text ?? "";
+          // PD 분류·답장. DJ 멘트 음성 합성이나 곡 다운로드까지
+          // 기다리지 않으므로 답장이 채팅 피드에 바로 오른다.
+          let reply = await ctx.inference.complete(
+            [
+              `시간대 코너: 「${corner.label}」 (시각 자체는 말하지 않는다)`,
+              args.broadcasting
+                ? args.currentSongTitle
+                  ? `방송 상태: 재생 중. 지금 곡은 ${args.currentSongArtist ?? ""} - ${args.currentSongTitle}. 이 곡은 끊지 않는다.`
+                  : "방송 상태: 재생 중(DJ 멘트 중이거나 곡 전환 중). 지금 흐름은 끊지 않는다."
+                : "방송 상태: 멈춰 있음. 신청곡·주제는 방송을 시작하면 첫 멘트부터 반영된다.",
+              rc.topic
+                ? `현재 방송 주제(고정 중): "${rc.topic}"`
+                : "현재 방송 주제: 없음.",
+              `현재 장르 지시: ${GENRE_GUIDE[args.genre]}`,
+              pendingQueue.length
+                ? `이미 접수돼 대기 중인 신청곡 ${pendingQueue.length}곡(순서대로): ${pendingQueue.map((p) => `${p.artist} - ${p.title}`).join(" / ")}`
+                : "대기 중인 신청곡: 없음.",
+              rc.tasteNotes.length
+                ? `청취자 취향 메모리: ${rc.tasteNotes.join(" / ")}`
+                : "",
+              mentContext.length
+                ? `최근 DJ 멘트(오래된 것부터, 마지막이 직전 멘트):\n${mentContext
+                    .map(
+                      (m, i) =>
+                        `${i + 1}. ${m.songArtist || m.songTitle ? `(${m.songArtist ?? ""} - ${m.songTitle ?? ""}) ` : ""}${m.text}`,
+                    )
+                    .join("\n")}`
+                : "",
+              history.length
+                ? `최근 채팅 주고받음:\n${history.map((t) => `${t.role === "pd" ? "PD" : "청취자"}: ${t.text}`).join("\n")}`
+                : "",
+              `금지어(절대 쓰지 마라): ${BANNED_WORDS.join(", ")}`,
+              `청취자가 방금 보낸 메시지: "${args.text}"`,
+              "분류 순서: 먼저 직전 멘트가 청취자에게 퀴즈·질문을 던졌는지 보고, 방금 메시지가 그 답인지 판단해라. 답이면 kind=chat으로 정답/오답·내용 반응만 하고 신청곡·주제로 만들지 마라. 단 방금 메시지에 명시적 신청('틀어줘', '신청', '다음 곡')이나 주제 지시('~로 쭉', '~ 분위기로')가 있으면 그 의도를 우선해라.",
+              "위 글을 읽고 생각해서 kind를 가르고, PD로서 채팅 답장(reply)을 써라.",
+              "청취자 글에서 앞으로 선곡에 쓸 취향(좋아하는 가수·장르·분위기, 싫어하는 것, 자주 듣는 상황)이 드러나면 tasteNote에 한 줄로 적어라. 없으면 빈 문자열. 이미 취향 메모리에 있는 내용이면 빈 문자열. 주제는 tasteNote에 중복해서 적지 마라.",
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
             {
-              system: DJ_PERSONA,
-              schema: z.object({ ment: z.string().describe("고쳐 쓴 DJ 답장") }),
-              timeout_secs: 30,
+              system: PD_PERSONA,
+              schema: z.object({
+                kind: z
+                  .enum(["request", "topic", "chat"])
+                  .describe(
+                    "request=신청곡 접수, topic=주제 고정/해제, chat=일반 대화 응답",
+                  ),
+                reply: z.string().describe("PD 채팅 답장, 1~3문장"),
+                songTitle: z
+                  .string()
+                  .describe("접수할 신청곡 제목(원표기), 없으면 빈 문자열"),
+                songArtist: z
+                  .string()
+                  .describe("접수할 신청곡 가수(원표기), 없으면 빈 문자열"),
+                topicDirective: z
+                  .string()
+                  .describe("고정할 방송 주제 한 구, 없으면 빈 문자열"),
+                clearTopic: z
+                  .boolean()
+                  .describe("방송 주제를 해제하라는 뜻이면 true"),
+                tasteNote: z
+                  .string()
+                  .describe("새로 알게 된 청취자 취향 한 줄, 없으면 빈 문자열"),
+              }),
+              timeout_secs: 40,
             },
           );
-          if (rewritten.ment.trim()) ment = rewritten.ment;
-        } catch {
-          // 재작성 실패 시 원래 답장을 쓴다.
-        }
-      }
 
-      if (wantSong && !songPlayable) {
-        ment = `${ment.trim()} 다만 공식 음원을 찾지 못해서 이 곡은 건너뛸게요.`;
-      }
-      const audio = args.voice
-        ? await synthesizeMent(ctx, ment, args.voice)
-        : { audioBlobKey: null, audioUrl: null, error: null };
-      const segment: SegmentPayload = {
-        segmentKey: newSegmentKey(),
-        ment,
-        // 건너뛴 곡은 기록·최근 재생 목록에 남기지 않는다.
-        songTitle: songPlayable ? reply.songTitle : "",
-        songArtist: songPlayable ? reply.songArtist : "",
-        videoId: first?.videoId ?? null,
-        videoTitle: first?.videoTitle ?? null,
-        altVideoIds: rest.map((v) => v.videoId),
-        audioBlobKey: audio.audioBlobKey,
-        audioUrl: audio.audioUrl,
-        voice: args.voice ?? null,
-        voiceError: audio.error,
-        previewUrl: preview?.previewUrl ?? null,
-        artworkUrl: preview?.artworkUrl ?? null,
-        songAudioBlobKey: null,
-        songAudioUrl: null,
-        songDownloadFailed: false,
-        segmentType: songPlayable ? "request" : "chat",
-        corner: corner.label,
-        genre: args.genre,
-        playSong: songPlayable,
-      };
-      const djMessage = await insertDj(ctx, segment, args.instanceId);
-      await db
-        .update(schema.chatRequests)
-        .set({
-          status: "done",
-          djMessageId: djMessage.id,
-          updatedAt: Date.now(),
-        })
-        .where(eq(schema.chatRequests.requestId, args.requestId));
-      // 다운로드 완료 시 기록에 전곡을 붙여, 나중에 다시 틀 때
-      // 미리듣기부터 나가지 않게 한다.
-      if (songPlayable && first) {
-        attachSongAudioLater(ctx, djMessage.id, downloadPromise);
-      }
-      return {
-        status: "ready" as const,
-        userMessage: await toMessage(ctx, userRow),
-        djMessage,
-        segment,
-        playSong: segment.playSong,
-        altVideoIds: rest.map((v) => v.videoId),
-        voiceError: audio.error,
-        songDownloadFailed: false,
-        topic,
-      };
+          // 퀴즈 가드: 직전 멘트가 퀴즈를 냈고 방금 글에 명시적
+          // 신청·주제 표현이 없는데도 신청곡/주제로 분류했으면,
+          // 퀴즈 답 반응으로 다시 써서 바로잡는다. 단어 하나짜리
+          // 정답("유니버스")을 곡 제목으로 오인하는 경우를 막는다.
+          const mentAskedQuiz =
+            /퀴즈|빈칸|정답|맞혀\s*보|맞춰\s*보|채팅에\s*남겨|답을\s*남겨/.test(
+              lastMentText,
+            );
+          const explicitIntent =
+            /틀어|신청|다음\s*곡|으로\s*쭉|분위기로|주제|해제|풀어줘|계속\s*틀/.test(
+              args.text,
+            );
+          if (mentAskedQuiz && !explicitIntent && reply.kind !== "chat") {
+            let corrected =
+              "퀴즈 답으로 받았어요. 방금 멘트에서 낸 문제의 답으로 확인할게요.";
+            try {
+              const fix = await ctx.inference.complete(
+                [
+                  `직전 DJ 멘트: ${lastMentText}`,
+                  `청취자가 채팅에 남긴 답: "${args.text}"`,
+                  "이 답이 퀴즈 정답인지 판단해 PD 채팅 답장만 써라. 정답이면 맞혔다고 반기고 정답 단어·가사를 확인해 주고, 오답이면 아쉽다고 하며 힌트나 정답을 알려줘라. 신청곡 접수·주제 변경 이야기는 하지 마라. 1~3문장.",
+                ].join("\n\n"),
+                {
+                  system: PD_PERSONA,
+                  schema: z.object({
+                    reply: z.string().describe("PD 채팅 답장, 1~3문장"),
+                  }),
+                  timeout_secs: 40,
+                },
+              );
+              if (fix.reply.trim()) corrected = fix.reply.trim();
+            } catch {
+              // 교정 실패 시에도 신청곡 오인 답장은 내보내지 않는다.
+            }
+            reply = {
+              ...reply,
+              kind: "chat",
+              reply: corrected,
+              songTitle: "",
+              songArtist: "",
+              topicDirective: "",
+              clearTopic: false,
+            };
+          }
+
+          // 주제 적용: 새로 잡으면 교체, 해제하면 비운다. 이후 모든
+          // 구간(프리페치 포함)이 이 주제를 최우선으로 따른다. 모델이
+          // 지시를 비워도 명백한 방향 요청은 서버가 주제로 확정한다.
+          let topic = rc.topic;
+          const directive = reply.topicDirective.trim().slice(0, 120);
+          if (directive) {
+            topic = directive;
+          } else if (reply.clearTopic) {
+            topic = null;
+          } else if (reply.kind === "topic") {
+            const fallback = deriveTopicFallback(args.text, reply.reply);
+            if (fallback) topic = fallback;
+          }
+          await saveCriteria(ctx, {
+            genre: args.genre,
+            topic,
+            voice: args.voice,
+            mentLength: args.mentLength,
+          }).catch(() => undefined);
+
+          // 취향 메모리 저장(중복이면 건너뜀)
+          const tasteNote = reply.tasteNote.trim().slice(0, 120);
+          if (tasteNote && !rc.tasteNotes.some((t) => t === tasteNote)) {
+            await db
+              .insert(schema.tasteNotes)
+              .values({ note: tasteNote, source: "chat" });
+            ctx.invalidateQueries();
+          }
+
+          // 신청곡 접수: 공식 음원이 있는 곡만 대기열에 넣는다.
+          // 배경음악·MR·반주 같은 비공식 영상으로 대신 트는 약속은
+          // 하지 않는다. 접수 즉시 전곡 다운로드를 시작해 다음
+          // 멘트 뒤 곡 시작이 밀리지 않게 한다.
+          let replyText = reply.reply.trim().slice(0, 500);
+          let queuedSong: { title: string; artist: string } | null = null;
+          const wantSong =
+            reply.kind !== "chat" &&
+            !!reply.songTitle.trim() &&
+            !!reply.songArtist.trim();
+          if (wantSong) {
+            const title = reply.songTitle.trim().slice(0, 200);
+            const artist = reply.songArtist.trim().slice(0, 200);
+            const alreadyQueued = pendingQueue.find((p) =>
+              isSameSong(
+                { title, artist },
+                { title: p.title, artist: p.artist },
+              ),
+            );
+            if (alreadyQueued) {
+              queuedSong = {
+                title: alreadyQueued.title,
+                artist: alreadyQueued.artist,
+              };
+            } else {
+              const videos = await resolveYouTube(artist, title);
+              if (videos.length > 0) {
+                await db.insert(schema.pendingRequests).values({
+                  deviceId: args.instanceId,
+                  title,
+                  artist,
+                  text: args.text,
+                  sourceRequestId: args.requestId,
+                  status: "pending",
+                });
+                queuedSong = { title, artist };
+                // 다음 멘트까지 현재 곡이 흐르는 동안 전곡을 받아 둔다.
+                void downloadFirstCandidate(ctx, videos).catch(
+                  () => undefined,
+                );
+              } else {
+                replyText = `${replyText} 다만 공식 음원을 찾지 못해서 이 곡은 접수하지 못했어요. 다른 곡으로 말씀해 주세요.`;
+              }
+            }
+          }
+
+          const segmentType = queuedSong
+            ? "pd-request"
+            : reply.clearTopic
+              ? "pd-topic-clear"
+              : reply.kind === "topic" || directive
+                ? "pd-topic"
+                : "pd-chat";
+          const [pdRow] = await db
+            .insert(schema.messages)
+            .values({
+              role: "pd",
+              text: replyText,
+              segmentType,
+              deviceId: args.instanceId,
+            })
+            .returning();
+          if (!pdRow) throw new Error("PD 답장 저장에 실패했어요.");
+          await db
+            .update(schema.chatRequests)
+            .set({
+              status: "done",
+              djMessageId: pdRow.id,
+              updatedAt: Date.now(),
+            })
+            .where(eq(schema.chatRequests.requestId, args.requestId));
+          ctx.invalidateQueries();
+          return {
+            status: "ready" as const,
+            kind: reply.kind,
+            userMessage: await toMessage(ctx, userRow),
+            pdMessage: await toMessage(ctx, pdRow),
+            queuedSong,
+            topic,
+          };
         })();
       } catch (err) {
         await db
@@ -4268,6 +4831,8 @@ export const Actions = {
         await db.delete(schema.messages).where(eq(schema.messages.id, r.id));
       }
       await db.delete(schema.chatRequests);
+      // 기록을 지우면 PD 접수 신청곡 대기열도 함께 비운다.
+      await db.delete(schema.pendingRequests);
       ctx.invalidateQueries();
       return { ok: true };
     },

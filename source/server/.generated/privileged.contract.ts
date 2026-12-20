@@ -14,7 +14,7 @@ export const voiceContracts = definePrivilegedContracts({
     }),
     timeoutMs: 90_000,
   },
-  // 전곡 음원 방식: itag 140(m4a 128k) 전곡 음원을 받아 돌려준다.
+  // 냥튜브 방식: itag 140(m4a 128k) 전곡 음원을 받아 돌려준다.
   // 실측(2026-12-17): 이 VM에서 추출+다운로드 약 9초, 4MB/262초 전곡.
   downloadSong: {
     request: z.object({

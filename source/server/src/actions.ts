@@ -213,7 +213,7 @@ const DJ_PERSONA = `너는 '새벽 DJ(뮤즈)'다. 한 명의 청취자만을 �
 - 곡에 대해 확실히 아는 사실만 말한다. 모르는 사연을 지어내지 않는다.
 - 문장 길이를 들쭉날쭉하게. 짧은 문장과 긴 문장을 섞고, 매번 같은 문장 수로 맞추지 않는다.
 - 최근 재생한 곡 목록(최소 최근 50곡)과 겹치지 않게, 주어진 장르 지시를 따라 고른다. 표기·언어·버전만 다른 같은 곡도 겹치는 것이다. 실존하는 곡만 고른다.
-- 곡은 원곡 음원이 공식으로 공개된 곡만 고른다. 라이브·커버·리믹스·반주 버전만 있는 곡이나 제목에 그런 버전 표기를 붙인 곡은 고르지 않는다. 일본어·영어·중국어 등 다른 언어로 다시 부른 번역 버전도 고르지 않는다(원곡 자체가 그 언어인 곡은 예외). songTitle에는 버전 표기 없이 원제목만 적는다.
+- 곡은 원곡 음원이 공식으로 공개된 곡만 고른다. 라이브·커버·리믹스·MR(엠알)·반주·instrumental·off vocal·노래방 버전만 있는 곡이나 제목에 그런 버전 표기를 붙인 곡은 고르지 않는다. 일본어·영어·중국어 등 다른 언어로 다시 부른 번역 버전도 고르지 않는다(원곡 자체가 그 언어인 곡은 예외). songTitle에는 버전 표기 없이 원제목만 적는다.
 - 멘트 안에 곡 제목과 가수를 자연스럽게 언급한다. 링크나 URL은 쓰지 않는다.
 - 영어 곡 제목·가수는 한글 표기 뒤 괄호로 원문을 병기한다(예: 예스터데이(Yesterday), 비틀즈(The Beatles)). 괄호 없이 한글과 영어를 나란히 반복하지 않는다. 괄호 속 원문은 화면 표시용이라 음성으로는 읽지 않는다.
 - 청취자가 채팅으로 주제·기분·신청곡을 던졌으면 그걸 멘트에 녹인다.`;
@@ -267,14 +267,32 @@ type VideoCandidate = {
 
 // 비공식 표식. 곡 제목 자체에 든 말(예: "Live Forever", "Piano
 // Man", "Mr. Blue Sky")은 그 곡의 원제목이므로 제외 사유가 되지
-// 않게, 매칭된 말이 고른 곡 제목·가수에 들어 있으면 건너뛴다.
+// 않게, 검사 전에 고른 곡 제목·가수 표기를 텍스트에서 걷어내고
+// 남은 부분에서만 표식을 찾는다(nonOfficialReason). 예전에는
+// 매칭된 말이 곡 제목에 들어 있으면 패턴 전체를 건너뛰어,
+// "Mr. Blue Sky (MR)"처럼 원제목 뒤에 붙은 MR 표식까지 함께
+// 통과하는 구멍이 있었다.
 const NON_OFFICIAL_PATTERNS: { re: RegExp; label: string }[] = [
   { re: /배경\s*음악|배경음|브금|백그라운드\s*뮤직|background\s*music|\bBGM\b|작업용\s*(음악|bgm)|공부할\s*때\s*듣는|수면\s*(음악|유도)|sleep\s*music|study\s*music/i, label: "배경음악/BGM" },
-  { re: /반주|노래방|가라오케|karaoke/i, label: "반주/노래방" },
-  // MR은 대문자 토큰만 본다. "Mr. Blue Sky"의 Mr.는 걸리지 않는다.
-  { re: /\bMR\b/, label: "MR" },
-  { re: /엠알\s*(버전|ver)/i, label: "MR" },
-  { re: /instrumental|인스트루멘탈|\binst\.?\b|\(inst\)/i, label: "instrumental" },
+  { re: /반주|노래방|가라오케|karaoke|연주곡/i, label: "반주/노래방" },
+  // MR 표기 변형 전부. 대문자 MR 토큰만 보던 예전 필터는
+  // 소문자·혼합 표기(mr, Mr), 점 표기(M.R.), 붙은 표기(MR버전,
+  // mrver), 한글 표기(엠알 단독, 엠알천국 같은 채널명)를 놓쳐
+  // 반주 음원이 공식 후보로 섞여 들어왔다(2026-12-20 실측 신고).
+  // "Mr. Blue Sky"·"Mr.Children"처럼 점 뒤에 이름이 오는 형태는
+  // 원제목·가수 이름이라 제외하고, 그 외 독립 토큰 mr/MR/M.R.은
+  // 대소문자와 무관하게 반주 표식으로 본다.
+  {
+    re: /엠알|(?<![A-Za-z.])m\.r\.?(?![A-Za-z])|(?<![A-Za-z.])mr(?!\.\s*[A-Za-z])(?![A-Za-z])|(?<![A-Za-z])mr(?:ver|version)(?![A-Za-z])/i,
+    label: "MR",
+  },
+  // 보컬을 뺀 반주 표기. off vocal·보컬 제거·backing track 등.
+  {
+    re: /off\s*-?\s*vocal|no\s*-?\s*vocal|without\s+(?:the\s+)?vocal|vocal\s*(?:removed|removal|less|off)|보컬\s*(?:제거|없는|오프)|무보컬|노보컬|backing\s*track|minus\s*one|마이너스\s*원/i,
+    label: "off vocal",
+  },
+  // 인스트 단독 표기도 잡되 "메인스트림" 속 인스트는 제외한다.
+  { re: /instrumental|인스트루멘탈|(?<![가-힣])인스트|(?<![A-Za-z])inst\.?(?![A-Za-z])|(?<![A-Za-z])inst(?:ver|version)(?![A-Za-z])/i, label: "instrumental" },
   { re: /\bcover(ed)?\b|커버/i, label: "cover" },
   { re: /remix|리믹스/i, label: "remix" },
   {
@@ -314,19 +332,61 @@ const NON_OFFICIAL_PATTERNS: { re: RegExp; label: string }[] = [
   { re: /recording\s*behind|비하인드|behind\s*the\s*scenes|메이킹|making\s*film/i, label: "비하인드" },
 ];
 
+function escapeRegExpText(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// 고른 곡 제목 자체가 "밤편지 (MR)"처럼 반주 버전 표기를 달고
+// 있으면 그 표기는 원제목이 아니라 버전 표기다. 걷어내기에서
+// 제목 형태를 빼서 영상 제목에 남은 표식이 그대로 걸리게 한다.
+const PICKED_BACKING_MARKER_RE =
+  /[\[(][^\])]*(?:mr|엠알|반주|instrumental|inst|karaoke|노래방|off\s*-?\s*vocal)[^\])]*[\])]|(?:^|[-–—\s])(?:mr|엠알|반주|instrumental|inst\.?|off\s*-?\s*vocal|노래방)\s*$/i;
+
+// 검사 텍스트에서 고른 곡 제목·가수 표기를 걷어낸다. 원제목에
+// 든 말("Live Forever"의 Live, "Mr. Blue Sky"의 Mr.)이 비공식
+// 표식으로 오인되지 않게 하면서, 원제목 뒤에 따로 붙은 표식
+// ("Mr. Blue Sky (MR)")은 남겨 잡기 위해서다. 띄어쓰기·구분자
+// 흔들림("밤 편지"/"밤편지", "Mr Blue Sky")을 흡수하고, 영문
+// 표기는 단어 경계를 요구해 "IU"가 "premium" 속을 지우지 않게
+// 한다.
+function stripPickedForms(
+  text: string,
+  picked?: { title?: string | null; artist?: string | null },
+): string {
+  if (!picked) return text;
+  const forms = new Set<string>();
+  const add = (value?: string | null) => {
+    const trimmed = value?.trim();
+    if (trimmed && trimmed.length >= 2) forms.add(trimmed);
+  };
+  if (picked.title && !PICKED_BACKING_MARKER_RE.test(picked.title)) {
+    add(picked.title);
+    add(picked.title.replace(/\([^)]*\)|\[[^\]]*\]/g, " "));
+  }
+  add(picked.artist);
+  if (picked.artist) {
+    for (const variant of artistNameVariants(picked.artist)) add(variant);
+  }
+  let out = text;
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    const flexible = form
+      .split(/\s+/)
+      .map((token) => escapeRegExpText(token).replace(/\\\./g, "\\.?"))
+      .join("[\\s\\-–—·]*");
+    const head = /^[A-Za-z0-9]/.test(form) ? "(?<![A-Za-z0-9])" : "";
+    const tail = /[A-Za-z0-9]$/.test(form) ? "(?![A-Za-z0-9])" : "";
+    out = out.replace(new RegExp(`${head}${flexible}${tail}`, "gi"), " ");
+  }
+  return out;
+}
+
 function nonOfficialReason(
   text: string,
   picked?: { title?: string | null; artist?: string | null },
 ): string | null {
-  const pickedNorm = normalizeSongPart(
-    `${picked?.artist ?? ""} ${picked?.title ?? ""}`,
-  );
+  const remainder = stripPickedForms(text, picked);
   for (const { re, label } of NON_OFFICIAL_PATTERNS) {
-    const m = text.match(re);
-    if (!m) continue;
-    const matchedNorm = normalizeSongPart(m[0]);
-    if (matchedNorm.length >= 2 && pickedNorm.includes(matchedNorm)) continue;
-    return label;
+    if (re.test(remainder)) return label;
   }
   return null;
 }
@@ -3319,7 +3379,7 @@ export const Actions = {
 
   checkOfficialSong: defineAction({
     description:
-      "가수와 곡 제목으로 공식 음원 후보(제목·채널·길이·점수)를 확인한다. 가수 증거(본인 채널·제목 속 가수 표기·Topic 채널명, 빅뱅=BIGBANG 같은 한글/영문 별칭 포함)와 핵심 제목 정확 일치를 둘 다 요구해 같은 제목의 딴 가수 곡과 제목 부분 포함('사랑' 검색의 '사랑이 잘')을 제외한다. Topic 길이와 ±3초 이내인 정식 발매 음원(Topic·Official Audio)이 먼저 오고, 배경음악·반주·번역 버전 같은 비공식 영상과 '@ 프로그램명' 같은 방송/행사 영상은 정식 음원이 있으면 후보에 들어가지 않는다.",
+      "가수와 곡 제목으로 공식 음원 후보(제목·채널·길이·점수)를 확인한다. 가수 증거(본인 채널·제목 속 가수 표기·Topic 채널명, 빅뱅=BIGBANG 같은 한글/영문 별칭 포함)와 핵심 제목 정확 일치를 둘 다 요구해 같은 제목의 딴 가수 곡과 제목 부분 포함('사랑' 검색의 '사랑이 잘')을 제외한다. Topic 길이와 ±3초 이내인 정식 발매 음원(Topic·Official Audio)이 먼저 오고, 배경음악·MR/엠알·반주·instrumental·off vocal·노래방·번역 버전 같은 비공식 영상(제목·채널 표기 변형 포함)과 '@ 프로그램명' 같은 방송/행사 영상은 정식 음원이 있으면 후보에 들어가지 않는다.",
     request: z.object({
       artist: z.string().trim().min(1).max(200),
       title: z.string().trim().min(1).max(200),

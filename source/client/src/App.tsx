@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type FormEvent,
 } from "react";
@@ -392,6 +393,12 @@ export function App() {
   // h-dvh가 줄지 않아 입력창이 키보드에 가려 글자가 겹쳤다
   // (2026-12-19 지적). visualViewport로 키보드가 차지한 만큼
   // 화면 아래를 비워 입력창이 키보드 위에 보이게 한다.
+  // v44: 그 여백만큼 피드 자리가 줄 때 피드가 최소 높이로
+  // 강제돼 입력창 위로 넘치던 겹침까지 함께 막는다. 루트에
+  // --kb-inset을 내려 theme.css가 키보드 열림 컴팩트 모드
+  // (플레이어 영역 높이 캡, 시각적 클립만)로 피드 자리를
+  // 보장하고, 피드 자체는 min-h-0 + overflow-hidden으로
+  // 어떤 높이에서도 입력창을 침범하지 않는다.
   const [keyboardInset, setKeyboardInset] = useState(0);
   useEffect(() => {
     const vv = window.visualViewport;
@@ -478,6 +485,11 @@ export function App() {
   const watchdogRef = useRef<number[]>([]);
   const userPausedRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  // 채팅 입력 포커스 여부와 직전 키보드 높이. 키보드가 열리고
+  // 닫히는 동안 피드 맨 아래(마지막 멘트)가 입력창 위에
+  // 보이도록 다시 고정하는 판단에 쓴다(v44).
+  const chatFocusedRef = useRef(false);
+  const prevKeyboardInsetRef = useRef(0);
   // 다음 멘트 프리페치: 곡 재생 시작과 동시에 준비를 시작해, 곡이
   // 끝나는 시점에 멘트가 바로 이어지게 한다. 준비한 시점의 주제를
   // 함께 들고 있어, 주제가 바뀌면 옛 주제로 준비된 멘트·곡을
@@ -494,6 +506,10 @@ export function App() {
   // 프리페치가 뒤늦게 도착해 방송에 끼어드는 것을 막는다.
   const prefetchGenRef = useRef(0);
   const prefetchFailAtRef = useRef(0);
+  // v45: 곡 timeupdate(미디어 이벤트)에서 다음 구간 준비를 다시
+  // 깨우는 마지막 시각. 화면 꺼짐에서는 인터벌 안전망이
+  // 스로틀링되지만 timeupdate는 곡이 흐르는 한 계속 온다.
+  const lastBgKickAtRef = useRef(0);
   // 프리페치된 멘트 음성은 미리 디코딩해 둔다. 곡 종료 시점에
   // fetch+디코딩 지연 없이 바로 멘트가 시작된다.
   const mentBufferCacheRef = useRef(new Map<string, Promise<AudioBuffer | null>>());
@@ -818,13 +834,24 @@ export function App() {
     if (mentBufferCacheRef.current.has(key)) return;
     const ctx = audioCtxRef.current;
     if (!ctx) return;
-    const pending = fetch(url, { signal: AbortSignal.timeout(12000) })
+    const pending: Promise<AudioBuffer | null> = fetch(url, {
+      signal: AbortSignal.timeout(12000),
+    })
       .then((res) => {
         if (!res.ok) throw new Error(`audio fetch ${res.status}`);
         return res.arrayBuffer();
       })
       .then((bytes) => ctx.decodeAudioData(bytes))
-      .catch(() => null);
+      .catch(() => null)
+      .then((buffer) => {
+        // v45: 실패(null)는 캐시에 남기지 않는다. 남겨 두면 곡
+        // 재생 중에 다시 받아 둘 기회가 없어, 곡 종료 시점에
+        // fetch+디코딩을 처음부터 하며 멘트 시작이 늦어진다.
+        if (!buffer && mentBufferCacheRef.current.get(key) === pending) {
+          mentBufferCacheRef.current.delete(key);
+        }
+        return buffer;
+      });
     mentBufferCacheRef.current.set(key, pending);
     // 캐시는 최근 몇 개만 유지한다.
     while (mentBufferCacheRef.current.size > 4) {
@@ -1449,6 +1476,20 @@ export function App() {
       let leadInSec = 0.06;
       let fallbackOffset: number | null = null;
       try {
+        // v45: 화면이 꺼졌거나 홈으로 나간 상태(hidden)에서 멘트가
+        // 시작되면 WebAudio를 건너뛰고 처음부터 <audio> 요소
+        // 채널로 재생한다. 곡과 같은 미디어 요소 채널이라 화면
+        // 꺼짐에도 OS가 재생을 유지하고, 멘트 종료(onended)도
+        // 그대로 와서 다음 곡 전환이 이어진다. WebAudio는
+        // AudioContext가 suspend돼 멘트가 무음으로 얼 수 있다.
+        // 볼륨 상한 1.0(부스트 불가)은 감수한다. 멘트 일시정지
+        // 중에는 청취자가 화면을 보고 있는 상태라 기존 경로 유지.
+        if (
+          document.visibilityState === "hidden" &&
+          !mentPausedRef.current
+        ) {
+          throw new Error("hidden: element channel");
+        }
         const ctx = ensureAudioCtx();
         if (!ctx) throw new Error("no AudioContext");
         if (ctx.state !== "running" && !mentPausedRef.current) {
@@ -1486,6 +1527,14 @@ export function App() {
           const bytes = await res.arrayBuffer();
           buffer = await ctx.decodeAudioData(bytes);
         }
+        // 버퍼를 받는 동안 화면이 꺼졌으면 아직 아무것도 들리지
+        // 않았으므로 처음부터 요소 채널로 넘긴다(v45).
+        if (
+          document.visibilityState === "hidden" &&
+          !mentPausedRef.current
+        ) {
+          throw new Error("hidden: element channel");
+        }
         const readyBuffer = buffer;
         await new Promise<void>((resolve, reject) => {
           const src = ctx.createBufferSource();
@@ -1500,12 +1549,21 @@ export function App() {
           const startCtxTime = ctx.currentTime;
           let done = false;
           let safetyTimer = 0;
+          // v45: 멘트 중 AudioContext가 OS에 의해 suspend/
+          // interrupted 되면 onstatechange로 즉시 감지한다.
+          // 250ms 인터벌 감시는 화면 꺼짐에서 타이머 스로틀링에
+          // 걸려 멘트가 무음으로 얼어 있는 시간이 길어졌다.
+          let stateHandler: (() => void) | null = null;
           const cleanup = () => {
             if (mentWatchRef.current) {
               window.clearInterval(mentWatchRef.current);
               mentWatchRef.current = null;
             }
             if (safetyTimer) window.clearInterval(safetyTimer);
+            if (stateHandler && ctx.onstatechange === stateHandler) {
+              ctx.onstatechange = null;
+            }
+            stateHandler = null;
           };
           const finish = () => {
             if (done) return;
@@ -1536,6 +1594,41 @@ export function App() {
           };
           mentResolveRef.current = finish;
           src.onended = finish;
+          // suspend/interrupted 즉시 감지 → resume 시도 → 안 되면
+          // 인터벌을 기다리지 않고 그 위치부터 요소 폴백(stall).
+          // 청취자 일시정지로 suspend한 경우는 mentPaused가 먼저
+          // 서 있어 건드리지 않는다.
+          let recovering = false;
+          stateHandler = () => {
+            if (done || mentPausedRef.current || recovering) return;
+            if (ctx.state === "running") return;
+            recovering = true;
+            const giveUp = window.setTimeout(() => {
+              recovering = false;
+              if (!done && !mentPausedRef.current && ctx.state !== "running") {
+                stall();
+              }
+            }, 800);
+            void ctx
+              .resume()
+              .then(() => {
+                window.clearTimeout(giveUp);
+                recovering = false;
+                if (
+                  !done &&
+                  !mentPausedRef.current &&
+                  ctx.state !== "running"
+                ) {
+                  stall();
+                }
+              })
+              .catch(() => {
+                window.clearTimeout(giveUp);
+                recovering = false;
+                if (!done && !mentPausedRef.current) stall();
+              });
+          };
+          ctx.onstatechange = stateHandler;
           src.start(ctx.currentTime + leadInSec, 0);
           // 첫 멘트 음성이 실제로 나가는 순간 오프닝 배경음을
           // 접는다. 살짝 먼저 시작해 멘트와 겹쳐 시끄럽지 않게 한다.
@@ -1919,6 +2012,46 @@ export function App() {
           dur: Number.isFinite(audio.duration) ? audio.duration : 0,
         };
         setProgress({ ...timeRef.current });
+        // v45: 곡이 끝나기 60초 전인데 다음 구간 준비분/진행 중
+        // 프리페치가 없으면, 타이머가 아니라 이 미디어 이벤트로
+        // 강제 재시도한다(실패 게이트 우회). 화면 꺼짐에서는
+        // 1초 인터벌 안전망이 스로틀링돼 프리페치 실패 재시도가
+        // 곡 종료 뒤로 밀릴 수 있었다. 준비분이 있으면 멘트
+        // 버퍼·전곡 바이트 프리로드도 함께 다시 깨운다(실패분은
+        // 캐시에 남지 않아 재시도가 된다). 과호출 방지 15초 간격.
+        if (
+          broadcastingRef.current &&
+          phaseRef.current === "song" &&
+          Number.isFinite(audio.duration) &&
+          audio.duration > 0
+        ) {
+          const remaining = audio.duration - audio.currentTime;
+          if (
+            remaining > 0 &&
+            remaining <= 60 &&
+            Date.now() - lastBgKickAtRef.current >= 15000
+          ) {
+            const ready = prefetchedRef.current;
+            if (!ready && !prefetchPromiseRef.current) {
+              lastBgKickAtRef.current = Date.now();
+              startPrefetch(true);
+            } else if (ready) {
+              lastBgKickAtRef.current = Date.now();
+              if (ready.segment.audioUrl) {
+                preloadMentAudio(
+                  ready.segment.audioUrl,
+                  ready.segment.audioBlobKey,
+                );
+              }
+              prepareSongAudio(
+                ready.segment.videoId,
+                ready.segment.songAudioUrl,
+                ready.segment.altVideoIds,
+                { retry: true },
+              );
+            }
+          }
+        }
       };
       audio.onloadedmetadata = () => {
         if (!previewModeRef.current) return;
@@ -2046,7 +2179,13 @@ export function App() {
       songAudioRef.current = audio;
     }
     return songAudioRef.current;
-  }, [prepareSongAudio, localSongPositionSec, markDirectSounded]);
+  }, [
+    prepareSongAudio,
+    localSongPositionSec,
+    markDirectSounded,
+    startPrefetch,
+    preloadMentAudio,
+  ]);
   const ensureSongAudioRef = useRef(ensureSongAudio);
   ensureSongAudioRef.current = ensureSongAudio;
 
@@ -3000,6 +3139,48 @@ export function App() {
     return () => window.clearInterval(t);
   }, [startPrefetch]);
 
+  // v45: 화면 복귀(visibilitychange) 복구. 화면 꺼짐/홈 이동
+  // 동안 OS가 AudioContext를 suspend하거나 곡 요소를 멈춰
+  // 세웠으면, 돌아온 순간 방송 상태에 맞게 다시 깨운다.
+  // 청취자 일시정지(mentPaused/userPaused)는 절대 침범하지
+  // 않는다 — 멈춰 둔 것은 멈춘 채로 둔다.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!broadcastingRef.current) return;
+      if (phaseRef.current === "ment" && !mentPausedRef.current) {
+        const ctx = audioCtxRef.current;
+        if (ctx && ctx.state !== "running") {
+          void ctx.resume().catch(() => undefined);
+        }
+        // 요소 채널 멘트가 OS에 멈춰 세워졌으면 그 위치부터 재개.
+        const el = mentElRef.current;
+        if (
+          mentChannelRef.current === "element" &&
+          el &&
+          el.paused &&
+          !el.ended &&
+          el.src &&
+          !el.src.startsWith("data:audio/wav")
+        ) {
+          void el.play().catch(() => undefined);
+        }
+      }
+      if (phaseRef.current === "song" && !userPausedRef.current) {
+        const audio = songAudioRef.current;
+        // 유튜브 채널로 넘어간 경우 stopPreview가 src를 비워
+        // 두므로, src가 남아 있으면 요소 채널 곡이다.
+        if (audio && audio.paused && !audio.ended && audio.src) {
+          void audio.play().catch(() => undefined);
+        }
+        // 꺼져 있는 동안 밀렸을 다음 구간 준비도 다시 깨운다.
+        startPrefetch();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [startPrefetch]);
+
   // 설정을 열 때마다 맨 위부터 보인다. 그리기 전에 맞추고,
   // 마운트 직후 자동 포커스가 중간으로 스크롤시켰을 경우를
   // 대비해 다음 프레임에도 한 번 더 맞춘다.
@@ -3100,6 +3281,31 @@ export function App() {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages.length, lastMessageId, pendingMent?.id, busy, layout]);
+
+  // 키보드 높이가 바뀌면(열림·닫힘·키보드 종류 전환) 레이아웃이
+  // 다시 잡힌 뒤 피드 맨 아래를 입력창 위에 고정한다. 포커스
+  // 시점 1회 고정만으로는 inset이 적용된 뒤 마지막 멘트가
+  // 입력창 뒤로 밀려 겹쳐 보였다(v44). 키보드가 닫혀 inset이
+  // 0으로 돌아올 때도 하단 고정을 복원한다.
+  useEffect(() => {
+    const prev = prevKeyboardInsetRef.current;
+    prevKeyboardInsetRef.current = keyboardInset;
+    if (!chatFocusedRef.current && !(prev > 0 && keyboardInset === 0)) {
+      return;
+    }
+    const pin = () => {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    const raf = window.requestAnimationFrame(pin);
+    const t1 = window.setTimeout(pin, 150);
+    const t2 = window.setTimeout(pin, 400);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [keyboardInset]);
 
   // ---------- 컨트롤 ----------
   const startBroadcast = async () => {
@@ -4302,8 +4508,8 @@ export function App() {
   const chatEl = (
     <div
       ref={scrollRef}
-      className={`min-h-[160px] flex-1 overflow-y-auto px-4 py-2 ${
-        isStudio ? "lg:min-h-0 lg:px-6" : ""
+      className={`min-h-0 flex-1 overflow-y-auto px-4 py-2 ${
+        isStudio ? "lg:px-6" : ""
       }`}
     >
       {state.isPending ? (
@@ -4669,7 +4875,7 @@ export function App() {
   const chatFormEl = (
     <form
       onSubmit={sendChat}
-      className="shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-4 pt-2 pb-safe"
+      className="relative z-10 shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-4 pt-2 pb-safe"
     >
       <div
         className={`flex items-center gap-2 pb-2 ${
@@ -4681,12 +4887,19 @@ export function App() {
           value={chatText}
           onChange={(e) => setChatText(e.target.value)}
           onFocus={() => {
+            chatFocusedRef.current = true;
             // 키보드가 올라온 뒤 피드 맨 아래가 입력창 위에
-            // 보이게 맞춘다.
-            window.setTimeout(() => {
+            // 보이게 맞춘다. 키보드 애니메이션·inset 적용이
+            // 늦는 기기가 있어 600ms에 한 번 더 고정한다(v44).
+            const pin = () => {
               const el = scrollRef.current;
               if (el) el.scrollTop = el.scrollHeight;
-            }, 350);
+            };
+            window.setTimeout(pin, 350);
+            window.setTimeout(pin, 600);
+          }}
+          onBlur={() => {
+            chatFocusedRef.current = false;
           }}
           placeholder="신청곡이나 주제를 던져보세요"
           {...FIELDS.sendChat.text}
@@ -5193,9 +5406,14 @@ export function App() {
     <div
       className={`flex h-dvh flex-col text-[var(--text)] ${
         isStudio ? "bg-[var(--bg)]" : "bg-[var(--surface-alt)]"
-      }`}
+      } ${keyboardInset > 0 ? "kb-open" : ""}`}
       style={
-        keyboardInset > 0 ? { paddingBottom: keyboardInset } : undefined
+        keyboardInset > 0
+          ? ({
+              paddingBottom: keyboardInset,
+              "--kb-inset": `${keyboardInset}px`,
+            } as CSSProperties)
+          : undefined
       }
     >
       <div
@@ -5215,7 +5433,7 @@ export function App() {
         >
           {/* w-full을 명시하지 않으면 휴대폰에서 이 영역이 내용
               너비만큼만 잡혀 플레이 창이 오른쪽까지 차지 않는다. */}
-          <aside className="flex min-h-0 w-full shrink-0 flex-col self-stretch lg:min-h-0">
+          <aside className="kb-aside flex min-h-0 w-full shrink-0 flex-col self-stretch lg:min-h-0">
             {controlsEl}
             {playerEl}
             {studioPanelEl}
@@ -5223,7 +5441,7 @@ export function App() {
           <main className="flex min-h-0 flex-1 flex-col">
             {/* 가사 패널은 멘트 피드 자리 위에만 얹힌다. 피드와
                 재생은 뒤에서 그대로 이어진다. */}
-            <div className="relative flex min-h-0 flex-1 flex-col">
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
               {chatEl}
               {lyricsEl}
             </div>

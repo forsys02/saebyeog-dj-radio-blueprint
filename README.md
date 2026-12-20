@@ -26,6 +26,10 @@
 | [설계도 HTML](https://forsys02.github.io/saebyeog-dj-radio-blueprint/) | 기능별 스크린샷 26장 포함 설계도 (공식 주소, 최종본) |
 | [saebyeog-dj-radio-blueprint.md](saebyeog-dj-radio-blueprint.md) | 설계도 마크다운 원본 |
 
+## 버전
+
+- 패키지·설계도 v45 (2026-12-20): v44 모바일 채팅 키보드 겹침 수정과 v45 화면 꺼짐 배경재생 보강 포함. 멀티기기 싱크는 v43에서 제거된 상태 유지.
+
 ## 기본값
 
 - 목소리 릴리, 장르 믹스, 멘트 길이 보통, PC 2단 스튜디오
@@ -42,6 +46,7 @@
 - 공식 음원만 선곡 (가수+제목 동시 체크, MV·배경음악·번역판 제외)
 - 가사 패널: 외국어 원문 줄 아래 한글 번역 줄 교차, 눈으로만
 - 백 버튼은 오버레이만 닫고 노래 유지, 배경재생 유지 (MediaSession 금지)
+- 모바일 채팅 입력 시 키보드 겹침 없음 (v44), 화면 꺼짐 배경재생 보강 (v45)
 - 주제를 잡으면 해제할 때까지 모든 선곡이 그 방향을 따름
 
 - 설치 파일(zip): https://github.com/forsys02/saebyeog-dj-radio-blueprint/raw/main/saebyeog-dj-radio-install.zip — APK처럼 파일 하나로 받아둘 수 있습니다. 실제 설치는 설치 페이지에서 프롬프트를 복사해 자기 뮤즈에 붙여넣는 방식입니다.

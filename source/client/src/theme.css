@@ -177,3 +177,17 @@ body {
     }
   }
 }
+
+/* v44 키보드 열림 컴팩트 모드(휴대폰 폭만): 키보드가 차지한
+   만큼(--kb-inset) 화면 아래를 비우면 헤더+조작 버튼+플레이어+
+   입력창이 안 줄어 피드 자리가 사라지고, 멘트와 채팅 입력창이
+   겹쳐 보였다. 플레이어 영역(aside) 높이를 캡해 헤더·피드·
+   입력창 자리 260px을 보장한다. 플레이어 iframe/오디오는
+   언마운트·display:none 없이 시각적으로만 잘라 배경재생을
+   건드리지 않는다. PC 2단(lg+)은 무변경. */
+@media (max-width: 1023px) {
+  .kb-open .kb-aside {
+    max-height: max(72px, calc(100dvh - var(--kb-inset, 0px) - 260px));
+    overflow: hidden;
+  }
+}

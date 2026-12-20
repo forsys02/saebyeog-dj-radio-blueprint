@@ -2311,50 +2311,6 @@ function attachSongAudioLater(
             ),
           ),
         );
-      // 현재/다음 구간 JSON에도 전곡을 붙여, 늦게 합류한 기기가
-      // 미리듣기로 떨어지지 않고 같은 전곡을 동기화 재생하게 한다.
-      for (let i = 0; i < 6; i++) {
-        const [brow] = await db.select().from(schema.broadcastState);
-        if (!brow) break;
-        const patch = (json: string | null): string | null => {
-          if (!json) return json;
-          try {
-            const seg = JSON.parse(json) as Record<string, unknown>;
-            if (seg.videoId !== got.videoId && seg.songAudioBlobKey) return json;
-            if (seg.videoId !== got.videoId) return json;
-            seg.songAudioBlobKey = got.blobKey;
-            seg.songAudioUrl = got.url;
-            seg.songDownloadFailed = false;
-            return JSON.stringify(seg);
-          } catch {
-            return json;
-          }
-        };
-        const currentSegmentJson = patch(brow.currentSegmentJson);
-        const pendingSegmentJson = patch(brow.pendingSegmentJson);
-        if (
-          currentSegmentJson === brow.currentSegmentJson &&
-          pendingSegmentJson === brow.pendingSegmentJson
-        ) {
-          break;
-        }
-        const [updated] = await db
-          .update(schema.broadcastState)
-          .set({
-            currentSegmentJson,
-            pendingSegmentJson,
-            version: brow.version + 1,
-            updatedAt: Date.now(),
-          })
-          .where(
-            and(
-              eq(schema.broadcastState.id, 1),
-              eq(schema.broadcastState.version, brow.version),
-            ),
-          )
-          .returning();
-        if (updated) break;
-      }
       ctx.invalidateQueries();
     })
     .catch(() => undefined);
@@ -2831,7 +2787,7 @@ async function insertDj(
     ctx.invalidateQueries();
     return toMessage(ctx, row);
   } catch (err) {
-    // 두 기기가 같은 구간을 같은 순간 공개하면 unique 키가 한쪽만
+    // 같은 구간을 재시도로 다시 공개하면 unique 키가 한쪽만
     // 통과시킨다. 진 쪽은 이미 기록된 같은 멘트를 돌려받는다.
     if (segmentKey) {
       const [existing] = await db
@@ -2845,48 +2801,15 @@ async function insertDj(
 }
 
 
-// ---------- 멀티기기 싱크: 존재 기록 + 발사 시각 예고 ----------
-// 먼저 듣고 있는 기기(호스트)가 현재 멘트/곡·발사 시각·준비된 다음
-// 멘트를 서버 한 행에 예고하고 하트비트로 갱신한다. 다른 기기는
-// 그 기록을 폴링해 상단 싱크 버튼을 띄우고, 누르면 발사 시각 기준
-// 위치로 점프하거나 약속 시각에 발사해 같이 듣는다. 예전 강제
-// 동기화와 달리 호스트가 아닌 기기의 독립 재생은 전혀 막지 않고,
-// 호스트 예고가 끊기면(종료·앱 닫힘) 싱크 버튼만 사라진다.
 type SegmentPayload = z.infer<typeof segmentSchema>;
-// 직접 튼 곡처럼 멘트 없는 구간도 예고할 수 있게 ment 빈 문자열 허용.
-const syncSegmentSchema = segmentSchema.extend({ ment: z.string().max(4000) });
-type SyncSegmentPayload = z.infer<typeof syncSegmentSchema>;
-// 호스트 하트비트가 이만큼 끊기면 다른 기기가 호스트 자리를
-// 이어받을 수 있다. 화면이 꺼진 호스트는 타이머가 늦어질 수
-// 있어 넉넉히 잡는다. 명시적 종료는 syncAnnounce(idle)로 즉시
-// 반영된다.
-const SYNC_HOST_STALE_MS = 90_000;
-// 하트비트가 끊겨도 예고된 타임라인(곡/멘트+곡)이 아직 끝나지
-// 않았으면 호스트가 화면 꺼진 채 재생 중일 수 있다. 그 구간
-// 동안은 싱크 버튼을 계속 보여준다. 앱을 껐다 다시 들어왔을 때
-// 호스트 하트비트만 늦어 버튼이 사라지는 일을 막는다. 단,
-// 하트비트 끊긴 지 이만큼 지나면 유령 기록으로 보고 접는다.
-const SYNC_HOST_TIMELINE_MAX_AGE_MS = 15 * 60_000;
-// 함께 듣는 기기 수 집계 기준. 폴링은 2초 간격이다.
-const SYNC_CLIENT_FRESH_MS = 15_000;
-
-function parseSyncSegment(json: string | null): SyncSegmentPayload | null {
-  if (!json) return null;
-  try {
-    const parsed = syncSegmentSchema.safeParse(JSON.parse(json));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
 async function refreshSegmentUrls(
   ctx: Ctx,
   segment: SegmentPayload | null,
 ): Promise<SegmentPayload | null> {
   if (!segment) return null;
   const out = { ...segment };
-  // 옛 예고 구간에 비공식 영상이 실려 있으면 싱크 기기가 그걸
-  // 재생하지 않게 영상과 전곡을 비운다(미리듣기만 남는다).
+  // 구간에 비공식 영상이 실려 있으면 그걸 재생하지 않게
+  // 영상과 전곡을 비운다(미리듣기만 남는다).
   if (
     out.videoTitle &&
     nonOfficialReason(out.videoTitle, {
@@ -2902,8 +2825,8 @@ async function refreshSegmentUrls(
   if (out.audioBlobKey) {
     out.audioUrl = await ctx.blobs.getUrl(out.audioBlobKey).catch(() => out.audioUrl);
   }
-  // 싱크 예고 구간도 영상 ID 기준 음원을 먼저 맞춘다. 예고에
-  // 다른 곡 음원이 실려 있으면 싱크 기기가 그 곡을 재생한다.
+  // 영상 ID 기준 음원을 먼저 맞춘다. 구간에 다른 곡 음원이
+  // 실려 있으면 그 곡이 재생되기 때문이다.
   if (out.videoId) {
     const key = `song/${out.videoId}.m4a`;
     const existing = await ctx.blobs.head(key).catch(() => null);
@@ -4257,247 +4180,6 @@ export const Actions = {
     },
   }),
 
-  // 호스트 기기가 지금 방송 상태와 발사 시각을 예고한다. 멘트/곡을
-  // 틀기 직전에 발사 시각(phaseStartedAt, 서버 epoch ms)을 먼저
-  // 기록하고, 재생 중에는 하트비트로 같은 스냅샷을 갱신한다.
-  // 다른 기기가 이미 호스트면 예고는 거절되고 그 기기는 독립
-  // 재생을 계속한다(호스트가 끝나면 다음 하트비트가 이어받는다).
-  syncAnnounce: defineAction({
-    description:
-      "재생 중인 기기가 현재 멘트/곡과 발사 시각을 서버에 예고해 다른 기기가 싱크 재생할 수 있게 한다.",
-    request: z.object({
-      deviceId: z.string().min(1).max(80),
-      label: z.string().min(1).max(30),
-      // 예고 순서. 네트워크에서 뒤바뀐 옛 스냅샷이 최신 상태를
-      // 덮지 않게 한다.
-      seq: z.number().int().min(0),
-      status: z.enum(["idle", "live", "paused"]),
-      phase: z.enum(["idle", "ment", "song", "waiting"]),
-      segment: syncSegmentSchema.nullable().optional(),
-      pendingSegment: syncSegmentSchema.nullable().optional(),
-      phaseStartedAt: z.number().int().nullable().optional(),
-      pendingStartsAt: z.number().int().nullable().optional(),
-      durationMs: z.number().int().min(0).nullable().optional(),
-      pausedPositionMs: z.number().int().min(0).nullable().optional(),
-    }),
-    response: z.object({
-      accepted: z.boolean(),
-      isHost: z.boolean(),
-      serverNow: z.number(),
-    }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const now = Date.now();
-      const [row] = await db
-        .select()
-        .from(schema.broadcastState)
-        .where(eq(schema.broadcastState.id, 1));
-      const hostFresh =
-        !!row &&
-        row.status !== "idle" &&
-        !!row.leaderId &&
-        row.leaderSeenAt !== null &&
-        now - row.leaderSeenAt < SYNC_HOST_STALE_MS;
-      if (args.status === "idle") {
-        // 종료 예고는 호스트 본인 것만 반영한다. 독립 재생하던
-        // 다른 기기의 종료가 호스트 방송을 지우면 안 된다.
-        if (row && row.leaderId === args.deviceId) {
-          await db
-            .update(schema.broadcastState)
-            .set({
-              status: "idle",
-              phase: "idle",
-              // leaderId와 seq를 남겨 둔다. 종료보다 먼저 보낸
-              // 예고가 뒤늦게 도착해 방송을 되살리지 않게 막는다.
-              leaderLabel: null,
-              leaderSeenAt: now,
-              playbackRevision: Math.max(row.playbackRevision, args.seq),
-              currentSegmentJson: null,
-              phaseStartedAt: null,
-              pausedPositionMs: null,
-              durationMs: null,
-              pendingSegmentJson: null,
-              pendingStartsAt: null,
-              version: row.version + 1,
-              updatedAt: now,
-            })
-            .where(eq(schema.broadcastState.id, 1));
-        }
-        return { accepted: true, isHost: false, serverNow: Date.now() };
-      }
-      if (hostFresh && row.leaderId !== args.deviceId) {
-        return { accepted: false, isHost: false, serverNow: Date.now() };
-      }
-      const sameHost = !!row && row.leaderId === args.deviceId && hostFresh;
-      if (
-        row &&
-        row.leaderId === args.deviceId &&
-        args.seq < row.playbackRevision
-      ) {
-        // 종료(idle) 뒤에 도착한 옛 예고도 여기서 걸린다.
-        if (!sameHost) {
-          return { accepted: false, isHost: false, serverNow: Date.now() };
-        }
-        // 뒤늦게 도착한 옛 스냅샷. 존재 하트비트만 갱신한다.
-        await db
-          .update(schema.broadcastState)
-          .set({ leaderSeenAt: now, updatedAt: now })
-          .where(eq(schema.broadcastState.id, 1));
-        return { accepted: true, isHost: true, serverNow: Date.now() };
-      }
-      const values = {
-        status: args.status,
-        phase: args.phase,
-        leaderId: args.deviceId,
-        leaderLabel: args.label,
-        leaderSeenAt: now,
-        currentSegmentJson: args.segment ? JSON.stringify(args.segment) : null,
-        phaseStartedAt: args.phaseStartedAt ?? null,
-        pausedPositionMs: args.pausedPositionMs ?? null,
-        durationMs: args.durationMs ?? null,
-        pendingSegmentJson: args.pendingSegment
-          ? JSON.stringify(args.pendingSegment)
-          : null,
-        pendingStartsAt: args.pendingStartsAt ?? null,
-        playbackRevision: args.seq,
-        epoch: sameHost ? row.epoch : (row?.epoch ?? 0) + 1,
-        updatedAt: now,
-      };
-      if (row) {
-        await db
-          .update(schema.broadcastState)
-          .set({ ...values, version: row.version + 1 })
-          .where(eq(schema.broadcastState.id, 1));
-      } else {
-        await db
-          .insert(schema.broadcastState)
-          .values({ id: 1, version: 1, ...values });
-      }
-      return { accepted: true, isHost: true, serverNow: Date.now() };
-    },
-  }),
-
-  // 다른 기기가 방송 중인지 확인하는 폴링. 싱크 버튼 표시와,
-  // 합류한 뒤에는 호스트 전환(다음 멘트/곡·일시정지·종료) 추적에
-  // 쓴다. 호출 자체가 이 기기의 존재 기록이기도 하다.
-  syncPoll: defineAction({
-    description:
-      "다른 기기에서 방송이 재생 중인지와 현재 멘트/곡·발사 시각을 가져온다.",
-    request: z.object({
-      deviceId: z.string().min(1).max(80),
-      label: z.string().min(1).max(30),
-      joined: z.boolean(),
-    }),
-    response: z.object({
-      serverNow: z.number(),
-      host: z
-        .object({
-          deviceId: z.string(),
-          label: z.string(),
-          status: z.enum(["live", "paused"]),
-          phase: z.enum(["idle", "ment", "song", "waiting"]),
-          segment: syncSegmentSchema.nullable(),
-          pendingSegment: syncSegmentSchema.nullable(),
-          phaseStartedAt: z.number().nullable(),
-          pendingStartsAt: z.number().nullable(),
-          durationMs: z.number().nullable(),
-          pausedPositionMs: z.number().nullable(),
-        })
-        .nullable(),
-      listenerCount: z.number(),
-    }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const now = Date.now();
-      const [client] = await db
-        .select()
-        .from(schema.broadcastClients)
-        .where(eq(schema.broadcastClients.instanceId, args.deviceId));
-      if (client) {
-        await db
-          .update(schema.broadcastClients)
-          .set({
-            label: args.label,
-            joined: args.joined ? 1 : 0,
-            lastSeenAt: now,
-            joinedAt: args.joined ? (client.joinedAt ?? now) : null,
-          })
-          .where(eq(schema.broadcastClients.instanceId, args.deviceId));
-      } else {
-        await db.insert(schema.broadcastClients).values({
-          instanceId: args.deviceId,
-          label: args.label,
-          joined: args.joined ? 1 : 0,
-          lastSeenAt: now,
-          joinedAt: args.joined ? now : null,
-        });
-      }
-      const [row] = await db
-        .select()
-        .from(schema.broadcastState)
-        .where(eq(schema.broadcastState.id, 1));
-      const hostFresh =
-        !!row &&
-        row.status !== "idle" &&
-        !!row.leaderId &&
-        row.leaderSeenAt !== null &&
-        now - row.leaderSeenAt < SYNC_HOST_STALE_MS;
-      // 하트비트가 끊겨도 예고 타임라인이 아직 끝나지 않았으면
-      // 호스트가 화면 꺼진 채 재생 중일 수 있다. 곡 단계는 곡
-      // 끝까지, 멘트 단계는 멘트 뒤 곡까지를 살아 있는 구간으로
-      // 본다. 일시정지·대기 단계는 타임라인이 없어 신선한
-      // 하트비트만 인정한다.
-      const timelineAlive = (() => {
-        if (!row || row.status !== "live" || !row.leaderId) return false;
-        if (row.leaderSeenAt === null) return false;
-        if (now - row.leaderSeenAt >= SYNC_HOST_TIMELINE_MAX_AGE_MS) {
-          return false;
-        }
-        if (row.phaseStartedAt === null) return false;
-        const elapsedMs = now - row.phaseStartedAt;
-        if (row.phase === "song") {
-          return elapsedMs < (row.durationMs ?? 10 * 60_000) + SYNC_HOST_STALE_MS;
-        }
-        if (row.phase === "ment") {
-          return elapsedMs < (row.durationMs ?? 60_000) + 8 * 60_000;
-        }
-        return false;
-      })();
-      const clients = await db.select().from(schema.broadcastClients);
-      const listenerCount = clients.filter(
-        (c) =>
-          c.joined === 1 &&
-          c.instanceId !== row?.leaderId &&
-          now - c.lastSeenAt < SYNC_CLIENT_FRESH_MS,
-      ).length;
-      if ((!hostFresh && !timelineAlive) || !row?.leaderId) {
-        return { serverNow: Date.now(), host: null, listenerCount: 0 };
-      }
-      const segment = parseSyncSegment(row.currentSegmentJson);
-      const pendingSegment = parseSyncSegment(row.pendingSegmentJson);
-      return {
-        serverNow: Date.now(),
-        host: {
-          deviceId: row.leaderId,
-          label: row.leaderLabel ?? "다른 기기",
-          status: row.status === "paused" ? ("paused" as const) : ("live" as const),
-          phase: row.phase,
-          segment: segment
-            ? await refreshSegmentUrls(ctx, segment)
-            : null,
-          pendingSegment: pendingSegment
-            ? await refreshSegmentUrls(ctx, pendingSegment)
-            : null,
-          phaseStartedAt: row.phaseStartedAt,
-          pendingStartsAt: row.pendingStartsAt,
-          durationMs: row.durationMs,
-          pausedPositionMs: row.pausedPositionMs,
-        },
-        listenerCount,
-      };
-    },
-  }),
-
   clearPlayedSongs: defineAction({
     description:
       "최근 재생한 곡 목록을 비운다. 비운 뒤에는 최근 50곡 반복 금지 기준도 처음부터 다시 쌓인다.",
@@ -4526,10 +4208,6 @@ export const Actions = {
         await db.delete(schema.messages).where(eq(schema.messages.id, r.id));
       }
       await db.delete(schema.chatRequests);
-      // 싱크 예고도 함께 지운다. 지운 기록의 멘트·곡이 싱크
-      // 버튼으로 되살아나면 안 된다.
-      await db.delete(schema.broadcastState);
-      await db.delete(schema.broadcastClients);
       ctx.invalidateQueries();
       return { ok: true };
     },

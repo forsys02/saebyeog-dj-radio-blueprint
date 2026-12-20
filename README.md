@@ -20,16 +20,16 @@
 | [CLONE-INSTALL.md](CLONE-INSTALL.md) | 받는 사람용 설치 설계도 |
 | [INSTALL.md](INSTALL.md) | 복사용 설치 프롬프트와 패키지 설명 |
 | [source/](https://github.com/forsys02/saebyeog-dj-radio-blueprint/tree/main/source) | 소스 코드 링크 (설계도와 별도) |
-| `source-bundle.json` | 소스 36개 파일 전체를 한 파일에 담은 번들 |
+| `source-bundle.json` | 소스 37개 파일 전체를 한 파일에 담은 번들 |
 | `source/` | 같은 소스를 파일별로 펼친 폴더 |
 | `MANIFEST.json` | 파일별 바이트 수·SHA-256 해시와 기본값 |
-| [설계도 HTML](https://forsys02.github.io/saebyeog-dj-radio-blueprint/) | 기능별 스크린샷 27장 포함 설계도 (공식 주소, 최종본) |
+| [설계도 HTML](https://forsys02.github.io/saebyeog-dj-radio-blueprint/) | 기능별 스크린샷 26장 포함 설계도 (공식 주소, 최종본) |
 | [saebyeog-dj-radio-blueprint.md](saebyeog-dj-radio-blueprint.md) | 설계도 마크다운 원본 |
 
 ## 기본값
 
 - 목소리 릴리, 장르 믹스, 멘트 길이 보통, PC 2단 스튜디오
-- 멘트 볼륨 125%, 곡 볼륨 65%, 싱크 감지 꺼짐
+- 멘트 볼륨 125%, 곡 볼륨 65%
 - 자동재생·연속재생 상시 ON (방송국이라 토글 없음)
 
 ## 개인정보

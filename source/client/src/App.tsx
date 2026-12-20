@@ -17,33 +17,6 @@ const FIELDS = actionFields<typeof Actions>();
 
 type Msg = ApiResponse<typeof api, "getState">["messages"][number];
 type Segment = NonNullable<ApiResponse<typeof api, "nextSegment">["segment"]>;
-// 멀티기기 싱크: 먼저 듣고 있는 기기(호스트)가 현재 멘트/곡과
-// 발사 시각을 서버에 예고하고, 다른 기기는 상단 싱크 버튼으로
-// 같은 위치부터 합류한다. 멘트/곡은 틀기 전에 발사 시각을 먼저
-// 예고하고 그 시각에 맞춰 시작해, 싱크 기기가 약속 시각에
-// 발사하거나 늦으면 그 위치로 점프할 수 있게 한다.
-type SyncHost = NonNullable<ApiResponse<typeof api, "syncPoll">["host"]>;
-const SYNC_MENT_LEAD_MS = 700;
-const SYNC_SONG_LEAD_MS = 600;
-// 싱크 기기가 곡 중간에 합류하면 src 로딩·seek·디코딩만큼 소리가
-// 늦게 나와 호스트보다 약 0.5초 뒤처진다. 합류 위치를 그만큼
-// 앞당겨 시작하고, 시작 뒤 위치를 다시 재서 남은 오차를 당긴다.
-const SYNC_JOIN_COMPENSATION_SEC = 0.45;
-// 재생 중 seek도 소리가 그 위치로 붙기까지 시간이 걸린다.
-// 보정 seek는 목표 위치보다 이만큼 앞을 찍는다.
-const SYNC_SEEK_COMPENSATION_SEC = 0.2;
-
-interface SyncSnapshot {
-  status: "idle" | "live" | "paused";
-  phase: "idle" | "ment" | "song" | "waiting";
-  segment: Segment | null;
-  pendingSegment: Segment | null;
-  phaseStartedAt: number | null;
-  pendingStartsAt: number | null;
-  durationMs: number | null;
-  pausedPositionMs: number | null;
-}
-
 // 기기 ID. 기기마다 따로 재생하므로, 선곡 맥락(채팅·구간 타입)을
 // 기기별로 가르는 데 쓴다. 최근 재생 목록은 기기 공통이다.
 // 새로고침해도 같은 기기로 이어진다.
@@ -212,7 +185,7 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   // 가사: 평소에는 보이지 않고, 곡 행 저장 버튼 왼쪽 가사 버튼을
   // 눌렀을 때만 멘트 피드 자리에 눈으로만 표시한다. DJ 멘트 음성으로
-  // 읽지 않으며, 재생·싱크 동작은 건드리지 않는다. 새로고침하면
+  // 읽지 않으며, 재생 동작은 건드리지 않는다. 새로고침하면
   // 다시 숨은 상태로 시작한다(저장하지 않음).
   const [showLyrics, setShowLyrics] = useState(false);
   // 설정 팝업·가사 패널 뒤로가기 가드. 열 때 history 항목을 하나
@@ -470,25 +443,6 @@ export function App() {
   // 멘트 시작 순간 이 행으로 글자를 먼저 보여주고, 실제 기록이
   // 도착하면 같은 텍스트를 보고 걷어낸다.
   const [pendingMent, setPendingMent] = useState<Msg | null>(null);
-  // 싱크 감지: 설정에서 켠 기기에서만 다른 기기 방송을 감지해
-  // 상단에 작은 싱크 재생 버튼을 띄운다. 기본값은 꺼짐이고,
-  // 기기별 설정이라 이 기기에만 저장한다(화면 구성과 같은 방식).
-  // 켜지 않은 기기는 호스트 폴링 자체를 하지 않는다.
-  const [syncDetect, setSyncDetect] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("radio-sync-detect") === "1";
-    } catch {
-      return false;
-    }
-  });
-  // 싱크: 다른 기기가 방송 중이면 그 예고(syncHost)가 들어와 상단에
-  // 싱크 버튼이 생긴다. 없으면 버튼은 공간을 차지하지 않는다.
-  // syncFollowing이면 이 기기는 호스트 예고를 따라 재생 중이다.
-  const [syncHost, setSyncHost] = useState<SyncHost | null>(null);
-  const [syncFollowing, setSyncFollowing] = useState(false);
-  const [syncJoining, setSyncJoining] = useState(false);
-  const [syncListenerCount, setSyncListenerCount] = useState(0);
-
   // 방송국이라 자동재생(멘트 뒤 곡 시작)과 연속재생(곡 끝나면 다음
   // 멘트+곡)은 항상 ON이다. 토글 없이 상시 동작한다.
   const [genre, setGenre] = useState<Genre>(() => {
@@ -572,8 +526,8 @@ export function App() {
   const instanceIdRef = useRef(makeInstanceId());
   const deviceLabelRef = useRef(deviceLabel());
   const broadcastingRef = useRef(false);
-  // 이 기기 방송 단계: idle | ment | song | paused | waiting
-  const phaseRef = useRef<"idle" | "ment" | "song" | "paused" | "waiting">("idle");
+  // 이 기기 방송 단계: idle | ment | song | paused
+  const phaseRef = useRef<"idle" | "ment" | "song" | "paused">("idle");
   const currentSegmentRef = useRef<Segment | null>(null);
   const mentPhaseStartRef = useRef(0);
   const mentRunRef = useRef(0);
@@ -601,13 +555,6 @@ export function App() {
     if (!guard || !cur) return;
     if (guard.key === (cur.videoId ?? cur.title)) guard.sounded = true;
   }, []);
-  // 직접 곡을 누른 직후에는 다음 멘트 생성을 잠시 미룬다. 생성
-  // 요청이 서버에서 오래 걸리는 동안 곡 발사 예고와 싱크 기기
-  // 폴링이 뒤로 밀리면, 다른 기기는 한참 동안 마지막 곡만
-  // 계속 재생한다. 누른 곡이 먼저 모든 기기에 닿은 뒤 준비한다.
-  const directPrefetchNotBeforeRef = useRef(0);
-  const directPrefetchTimerRef = useRef<number | null>(null);
-  const mentDelayTimerRef = useRef<number | null>(null);
   const pendingSeekRef = useRef(0);
   const localOverrideRef = useRef(false);
   const runSegmentRef = useRef<
@@ -615,257 +562,20 @@ export function App() {
         segment: Segment,
         opts?: {
           resume?: ResumeState | null;
-          mentOffsetSec?: number;
           forceMent?: boolean;
-          mentDelaySec?: number;
-          songDelaySec?: number;
-          syncCompensate?: boolean;
         },
       ) => Promise<void>)
     | null
   >(null);
-  // ---- 멀티기기 싱크 상태 ----
-  // following: 호스트 예고를 따라 재생 중. host: 내 예고가 서버에
-  // 받아들여진 상태(다른 기기가 싱크 버튼으로 합류할 수 있다).
-  const followingRef = useRef(false);
-  // 싱크 감지 토글의 최신값. 폴링·버튼 표시 판단이 렌더를
-  // 기다리지 않고 바로 이 값을 본다.
-  const syncDetectRef = useRef(syncDetect);
-  const syncHostRef = useRef<SyncHost | null>(null);
-  const isSyncHostRef = useRef(false);
-  // 서버 시각 - 이 기기 시각. 발사 시각은 서버 epoch 기준이라
-  // 이 오프셋으로 이 기기 시각으로 바꿔 예약한다. 기기 시계가
-  // 서로 어긋나 있어도 호스트 예고와 싱크 위치 계산이 같은
-  // 서버 시각 기준을 쓰게 하는 값이다.
-  const serverOffsetRef = useRef(0);
-  // 오프셋 추정에 쓴 가장 짧은 왕복 시간. 왕복이 긴 샘플은
-  // 네트워크 지터만큼 오프셋이 흔들려 버린다.
-  const serverOffsetRttRef = useRef<number | null>(null);
-  // 예고 순서. 페이지 재시작 뒤에도 단조 증가하게 시각 기반으로 잡는다.
-  const syncSeqRef = useRef(0);
-  const syncSnapshotRef = useRef<SyncSnapshot>({
-    status: "idle",
-    phase: "idle",
-    segment: null,
-    pendingSegment: null,
-    phaseStartedAt: null,
-    pendingStartsAt: null,
-    durationMs: null,
-    pausedPositionMs: null,
-  });
-  // 호스트가 예고한 다음 멘트(준비 완료분). 곡이 끝나면 폴링을
-  // 기다리지 않고 약속대로 바로 발사한다.
-  const pendingSyncRef = useRef<{ segment: Segment; startsAt: number | null } | null>(
-    null,
-  );
-  // 이미 적용한 호스트 상태 서명. 같은 상태가 폴링으로 반복 와도
-  // 재생을 다시 시작하지 않고 위치 보정만 한다.
-  const appliedSyncRef = useRef<string | null>(null);
-  const syncApplySeqRef = useRef(0);
-  const mentDurationRef = useRef(0);
-  const syncPollRef = useRef<(() => Promise<void>) | null>(null);
-  const lastSyncPollAtRef = useRef(0);
-  const lastSyncHeartbeatAtRef = useRef(0);
-
-  // ---- 싱크 예고 (호스트 쪽) ----
-  const serverNowMs = useCallback(
-    () => Date.now() + serverOffsetRef.current,
-    [],
-  );
-  // 서버 응답 시각과 왕복 시간으로 기기 시계 오프셋을 추정한다.
-  // 서버가 응답을 만든 시각(serverNow)은 왕복 구간의 가운데쯤에
-  // 있다고 보고, 왕복이 짧은 샘플만 골라 반영한다. 매 폴링마다
-  // 마지막 샘플로 덮으면 지터 한 번에 위치 계산이 수백 ms씩
-  // 튀어 싱크가 그만큼 어긋난다.
-  const updateServerOffset = useCallback((t0: number, serverNow: number) => {
-    const t1 = Date.now();
-    const rtt = t1 - t0;
-    if (rtt < 0 || rtt > 5000) return;
-    const sample = serverNow - (t0 + t1) / 2;
-    const bestRtt = serverOffsetRttRef.current;
-    if (bestRtt === null || rtt < bestRtt) {
-      serverOffsetRef.current = sample;
-      serverOffsetRttRef.current = rtt;
-      return;
-    }
-    // 시계가 천천히 흘러도 따라가게 허용 폭을 조금씩 넓힌다.
-    serverOffsetRttRef.current = Math.min(bestRtt + 2, 1000);
-    if (rtt <= bestRtt + 30) {
-      serverOffsetRef.current =
-        serverOffsetRef.current * 0.7 + sample * 0.3;
-    } else if (Math.abs(sample - serverOffsetRef.current) > 250) {
-      // 기기 시계 자체가 바뀐 경우(시간 동기화 등)는 천천히 따라간다.
-      serverOffsetRef.current += (sample - serverOffsetRef.current) * 0.5;
-      serverOffsetRttRef.current = rtt;
-    }
-  }, []);
-  const syncSegmentKey = useCallback((segment: Segment): string => {
-    return (
-      segment.segmentKey ||
-      `seg-${segment.videoId ?? segment.songTitle}-${segment.ment.slice(0, 16)}`
-    );
-  }, []);
-  const normalizeSyncSegment = useCallback(
-    (segment: Segment | null): Segment | null =>
-      segment ? { ...segment, segmentKey: syncSegmentKey(segment) } : null,
-    [syncSegmentKey],
-  );
-  // 직접 튼 곡처럼 멘트 구간이 없을 때 곡만으로 예고 페이로드를 만든다.
-  const songToSyncSegment = useCallback((song: Song): Segment => {
-    const seg = currentSegmentRef.current;
-    if (
-      seg &&
-      seg.songTitle === song.title &&
-      (seg.videoId ?? null) === (song.videoId ?? null)
-    ) {
-      return seg;
-    }
-    return {
-      segmentKey: `song-${song.videoId ?? song.title}`,
-      ment: "",
-      songTitle: song.title,
-      songArtist: song.artist,
-      videoId: song.videoId,
-      videoTitle: null,
-      altVideoIds: song.altVideoIds ?? [],
-      audioBlobKey: null,
-      audioUrl: null,
-      voice: null,
-      voiceError: null,
-      previewUrl: song.previewUrl ?? null,
-      artworkUrl: song.artworkUrl ?? null,
-      songAudioBlobKey: null,
-      songAudioUrl: song.songAudioUrl ?? null,
-      songDownloadFailed: !!song.downloadFailed,
-      segmentType: null,
-      corner: null,
-      genre: null,
-      playSong: true,
-    };
-  }, []);
-  // 현재 방송 스냅샷을 서버에 예고한다. 멘트/곡 발사 직전에
-  // 발사 시각과 함께 먼저 보내고, 이후 하트비트가 같은 스냅샷을
-  // 갱신한다. 싱크를 따라가는 중에는 예고하지 않는다.
-  const announceSync = useCallback(
-    (partial: Partial<SyncSnapshot>) => {
-      if (followingRef.current) return;
-      const snap = { ...syncSnapshotRef.current, ...partial };
-      // 지금 구간이 예고해 둔 다음 멘트와 같아졌으면 다음 예고는 비운다.
-      if (
-        snap.segment &&
-        snap.pendingSegment &&
-        syncSegmentKey(snap.segment) === syncSegmentKey(snap.pendingSegment)
-      ) {
-        snap.pendingSegment = null;
-        snap.pendingStartsAt = null;
-      }
-      syncSnapshotRef.current = snap;
-      if (snap.status === "idle") return;
-      const seq = Math.max(Date.now(), syncSeqRef.current + 1);
-      syncSeqRef.current = seq;
-      const t0 = Date.now();
-      void api
-        .syncAnnounce({
-          deviceId: instanceIdRef.current,
-          label: deviceLabelRef.current,
-          seq,
-          status: snap.status,
-          phase: snap.phase,
-          segment: normalizeSyncSegment(snap.segment),
-          pendingSegment: normalizeSyncSegment(snap.pendingSegment),
-          phaseStartedAt: snap.phaseStartedAt,
-          pendingStartsAt: snap.pendingStartsAt,
-          durationMs: snap.durationMs,
-          pausedPositionMs: snap.pausedPositionMs,
-        })
-        .then((res) => {
-          updateServerOffset(t0, res.serverNow);
-          isSyncHostRef.current = res.accepted && res.isHost;
-        })
-        .catch(() => undefined);
-    },
-    [normalizeSyncSegment, syncSegmentKey, updateServerOffset],
-  );
-  const announceSyncStop = useCallback(() => {
-    syncSnapshotRef.current = {
-      status: "idle",
-      phase: "idle",
-      segment: null,
-      pendingSegment: null,
-      phaseStartedAt: null,
-      pendingStartsAt: null,
-      durationMs: null,
-      pausedPositionMs: null,
-    };
-    if (followingRef.current) return;
-    isSyncHostRef.current = false;
-    const seq = Math.max(Date.now(), syncSeqRef.current + 1);
-    syncSeqRef.current = seq;
-    void api
-      .syncAnnounce({
-        deviceId: instanceIdRef.current,
-        label: deviceLabelRef.current,
-        seq,
-        status: "idle",
-        phase: "idle",
-      })
-      .catch(() => undefined);
-  }, []);
-  // 재생 중 존재 하트비트. 곡 위치를 실측으로 다시 앵커링해
-  // 버퍼링·채널 전환으로 생긴 어긋남이 싱크 기기에도 그대로
-  // 반영되게 하고, 다음 멘트 예고 발사 시각도 곡 길이가
-  // 확정되는 대로 채운다.
-  const syncHeartbeat = useCallback(() => {
-    lastSyncHeartbeatAtRef.current = Date.now();
-    if (!broadcastingRef.current || followingRef.current) return;
-    const snap = syncSnapshotRef.current;
-    if (snap.status === "idle") return;
-    const partial: Partial<SyncSnapshot> = {};
-    if (snap.phase === "song" && snap.status === "live") {
-      const pos =
-        previewModeRef.current && songAudioRef.current
-          ? songAudioRef.current.currentTime || 0
-          : timeRef.current.cur || 0;
-      if (liveRef.current.playing && pos > 0) {
-        partial.phaseStartedAt = Math.round(serverNowMs() - pos * 1000);
-      }
-      if (timeRef.current.dur > 0) {
-        partial.durationMs = Math.round(timeRef.current.dur * 1000);
-      }
-    }
-    if (snap.phase === "ment" && mentDurationRef.current > 0) {
-      partial.durationMs = Math.round(mentDurationRef.current * 1000);
-    }
-    const merged = { ...snap, ...partial };
-    if (
-      merged.pendingSegment &&
-      merged.phase === "song" &&
-      merged.phaseStartedAt &&
-      merged.durationMs
-    ) {
-      partial.pendingStartsAt = merged.phaseStartedAt + merged.durationMs;
-    }
-    announceSync(partial);
-  }, [announceSync, serverNowMs]);
-
   // 준비해 둔(또는 준비 중인) 다음 멘트를 버린다. 진행 중인 생성은
   // 세대 토큰이 바뀌어 도착해도 방송에 쓰이지 않는다.
   const discardPrefetch = useCallback(() => {
     prefetchGenRef.current += 1;
     prefetchedRef.current = null;
     prefetchPromiseRef.current = null;
-    if (directPrefetchTimerRef.current !== null) {
-      window.clearTimeout(directPrefetchTimerRef.current);
-      directPrefetchTimerRef.current = null;
-    }
     setNextMentState("");
     setBusy((prev) => (prev.startsWith("다음 멘트 준비") ? "" : prev));
-    // 예고해 둔 다음 멘트도 함께 거둔다. 버린 멘트가 싱크
-    // 기기에서 발사되면 안 된다.
-    if (syncSnapshotRef.current.pendingSegment) {
-      announceSync({ pendingSegment: null, pendingStartsAt: null });
-    }
-  }, [announceSync]);
+  }, []);
 
   const cancelNextPrep = useCallback(() => {
     nextPrepGenRef.current += 1;
@@ -1075,26 +785,6 @@ export function App() {
     setLayout(next);
   };
 
-  // 싱크 감지도 기기별이다. 켠 기기에서만 다른 기기 방송을
-  // 감지하고, 끄면 호스트 정보를 바로 버려 버튼이 즉시 사라진다.
-  // 이미 싱크 재생 중이면 감지를 꺼도 재생은 끊지 않고, 해제 뒤
-  // 부터 감지가 멈춘다.
-  const selectSyncDetect = (next: boolean) => {
-    syncDetectRef.current = next;
-    setSyncDetect(next);
-    try {
-      localStorage.setItem("radio-sync-detect", next ? "1" : "0");
-    } catch {
-      /* 저장소가 막힌 환경에서는 이번 실행에만 적용된다 */
-    }
-    if (!next && !followingRef.current) {
-      syncHostRef.current = null;
-      setSyncHost(null);
-      setSyncListenerCount(0);
-    }
-    if (next) void syncPollRef.current?.();
-  };
-
   const invalidate = useCallback(
     () => queryClient.invalidateQueries({ queryKey: ["state"] }),
     [queryClient],
@@ -1123,7 +813,7 @@ export function App() {
   const preloadMentAudio = useCallback((url: string, cacheKey?: string | null) => {
     // blob URL은 호출 때마다 새로 발급될 수 있어, 캐시는
     // 안정적인 blob 키로 잡는다. URL로 잡으면 미리 받아 둔
-    // 버퍼를 못 찾아 멘트 시작이 늦어지고 기기마다 어긋난다.
+    // 버퍼를 못 찾아 멘트 시작이 늦어진다.
     const key = cacheKey || url;
     if (mentBufferCacheRef.current.has(key)) return;
     const ctx = audioCtxRef.current;
@@ -1280,18 +970,11 @@ export function App() {
   const startPrefetch = useCallback(
     (force = false) => {
       if (!broadcastingRef.current) return;
-      // 싱크를 따라가는 기기는 다음 멘트를 만들지 않는다.
-      // 호스트가 예고한 다음 멘트를 발사한다.
-      if (followingRef.current) return;
       if (phaseRef.current !== "song") return;
       if (nextPreparingRef.current) return;
       // 채팅 답장이 주제를 바꿀 수 있어, 답장이 올 때까지는
       // 옛 주제로 다음 멘트를 준비하지 않는다.
       if (chatPendingRef.current) return;
-      // 직접 누른 곡의 발사 예고가 싱크 기기에 닿을 때까지는
-      // 다음 멘트 생성을 시작하지 않는다. 생성이 서버를 오래
-      // 붙잡으면 예고·폴링이 밀려 다른 기기가 마지막 곡만 튼다.
-      if (Date.now() < directPrefetchNotBeforeRef.current) return;
       // 선곡 기준 복원이 끝나기 전에는 기본값으로 다음 멘트를
       // 만들지 않는다. 복원이 끝나면 안전망이 다시 시작한다.
       if (!criteriaAdoptedRef.current) {
@@ -1343,16 +1026,6 @@ export function App() {
           }
           prefetchedRef.current = { segment, topic: topicAtStart };
           setNextMentState("준비 완료");
-          // 다음 멘트 예고: 싱크 기기가 멘트 음성·전곡을 미리
-          // 받아 두고 곡 종료 시각에 맞춰 발사할 수 있게 한다.
-          const snap = syncSnapshotRef.current;
-          announceSync({
-            pendingSegment: segment,
-            pendingStartsAt:
-              snap.phase === "song" && snap.phaseStartedAt && timeRef.current.dur > 0
-                ? snap.phaseStartedAt + Math.round(timeRef.current.dur * 1000)
-                : null,
-          });
           if (segment.audioUrl) preloadMentAudio(segment.audioUrl, segment.audioBlobKey);
           // 서버 다운로드가 실패로 끝났어도 여기서 다시 시도한다.
           // 현재 곡이 흐르는 동안 대체 후보까지 겹쳐 받아 두면
@@ -1375,7 +1048,7 @@ export function App() {
       })();
       prefetchPromiseRef.current = promise;
     },
-    [announceSync, ensureCriteria, preloadMentAudio, prepareSongAudio, serverVoice],
+    [ensureCriteria, preloadMentAudio, prepareSongAudio, serverVoice],
   );
 
   // 페이지 열 때 전곡을 미리 호출해 둔다. 마지막 곡과 저장한 곡은
@@ -1647,10 +1320,6 @@ export function App() {
     }
     mentChannelRef.current = null;
     mentPendingBeginRef.current = null;
-    if (mentDelayTimerRef.current) {
-      window.clearTimeout(mentDelayTimerRef.current);
-      mentDelayTimerRef.current = null;
-    }
     if (mentWatchRef.current) {
       window.clearInterval(mentWatchRef.current);
       mentWatchRef.current = null;
@@ -1701,8 +1370,8 @@ export function App() {
   const resumeMent = useCallback(() => {
     if (!mentPausedRef.current) return;
     setMentPaused(false);
-    // 멈춰 있던 시간만큼 멘트 시작 기준을 뒤로 밀어 진행바·
-    // 싱크 위치가 일시정지 구간을 건너뛰지 않게 한다.
+    // 멈춰 있던 시간만큼 멘트 시작 기준을 뒤로 밀어
+    // 진행바가 일시정지 구간을 건너뛰지 않게 한다.
     if (mentPauseStartedAtRef.current > 0) {
       mentPhaseStartRef.current += Date.now() - mentPauseStartedAtRef.current;
       mentPauseStartedAtRef.current = 0;
@@ -1736,14 +1405,6 @@ export function App() {
     }
   }, [setMentPaused]);
 
-  // 지금 멘트 재생 위치(초). 일시정지 중에는 멈춘 순간에 고정된다.
-  const mentPositionSec = useCallback((): number => {
-    const end = mentPausedRef.current
-      ? mentPauseStartedAtRef.current || Date.now()
-      : Date.now();
-    return Math.max(0, (end - mentPhaseStartRef.current) / 1000);
-  }, []);
-
   // 반환값: ok(재생됨) | blocked(자동재생 정책에 실제로 막힘) |
   // failed(음성 로딩·디코딩 등 다른 실패). 막힘 안내 배지는
   // blocked일 때만 띄운다. 방송 시작 터치로 잠금을 풀어 둔 뒤의
@@ -1752,11 +1413,8 @@ export function App() {
   const playMentAudio = useCallback(
     async (
       url: string,
-      offsetSec = 0,
-      delaySec = 0,
       opts?: {
         cacheKey?: string | null;
-        syncCompensate?: boolean;
         // 멘트 구간 재생이면 청취자가 걸어 둔 일시정지를 유지한
         // 채 시작한다(미리듣기·다시 듣기는 일시정지와 무관하다).
         respectPause?: boolean;
@@ -1780,28 +1438,10 @@ export function App() {
         }, 250);
         return t;
       };
-      // 멘트는 항상 지정된 위치(offsetSec, 기본 0 = 처음)부터
-      // 재생한다. 음성을 받아 오고 디코딩하는 데 걸린 시간만큼
-      // 시작 위치를 앞으로 당기면 멘트 초반이 잘려 나간다.
-      // (기기 동기화 시절의 타임라인 보정이었으나, 기기별 독립
-      // 재생으로 바뀐 뒤에는 로딩 지연이 그대로 초반 잘림이 된다.
-      // 로딩이 늦으면 시작이 늦어질 뿐, 앞부분을 건너뛰지 않는다.)
-      // 단, 싱크를 따라가는 기기(syncCompensate)는 호스트 멘트
-      // 위치에 붙어야 하므로, 발사 예약 시간을 넘겨 로딩에 쓴
-      // 시간만큼 시작 위치를 앞당긴다. 예약 안에 준비가 끝나면
-      // 앞당기지 않아 멘트 처음부터 그대로 나온다.
-      const calledAt = Date.now();
-      const timingNow = (leadInSec = 0) => {
-        const elapsed = (Date.now() - calledAt) / 1000;
-        const delayLeft = Math.max(0, delaySec - elapsed);
-        const overrun = opts?.syncCompensate
-          ? Math.max(0, elapsed - delaySec) + (delayLeft > 0 ? 0 : leadInSec)
-          : 0;
-        return {
-          delayLeft,
-          offsetNow: offsetSec + overrun,
-        };
-      };
+      // 멘트는 항상 처음부터 재생한다. 음성을 받아 오고
+      // 디코딩하는 데 걸린 시간만큼 시작 위치를 앞으로 당기면
+      // 멘트 초반이 잘려 나간다. 로딩이 늦으면 시작이 늦어질
+      // 뿐, 앞부분을 건너뛰지 않는다.
       // 곡 재생 중 몇 분 쉬던 AudioContext는 잠들어 있을 수 있다.
       // 깨운 직후 바로 첫 샘플을 내보내면 출력 스트림이 붙는
       // 동안 첫 음절이 먹힌다. 시작을 살짝 뒤로 예약해 스트림이
@@ -1847,15 +1487,6 @@ export function App() {
           buffer = await ctx.decodeAudioData(bytes);
         }
         const readyBuffer = buffer;
-        // 실제 멘트 길이는 싱크 예고(durationMs)에 실어, 늦게
-        // 합류한 기기가 멘트 끝난 뒤 위치까지 계산할 수 있게 한다.
-        mentDurationRef.current = readyBuffer.duration;
-        const { delayLeft, offsetNow } = timingNow(leadInSec);
-        if (offsetNow >= readyBuffer.duration - 0.05) {
-          setSpeaking(false);
-          mentChannelRef.current = null;
-          return "ok";
-        }
         await new Promise<void>((resolve, reject) => {
           const src = ctx.createBufferSource();
           src.buffer = readyBuffer;
@@ -1897,20 +1528,18 @@ export function App() {
               /* 이미 멈춤 */
             }
             // 실제로 들린 위치부터 <audio> 채널로 이어 튼다.
-            fallbackOffset =
-              offsetNow +
-              Math.max(0, ctx.currentTime - startCtxTime - delayLeft - leadInSec);
+            fallbackOffset = Math.max(
+              0,
+              ctx.currentTime - startCtxTime - leadInSec,
+            );
             reject(new Error("audio context stalled"));
           };
           mentResolveRef.current = finish;
           src.onended = finish;
-          src.start(
-            ctx.currentTime + delayLeft + leadInSec,
-            Math.max(0, offsetNow),
-          );
+          src.start(ctx.currentTime + leadInSec, 0);
           // 첫 멘트 음성이 실제로 나가는 순간 오프닝 배경음을
           // 접는다. 살짝 먼저 시작해 멘트와 겹쳐 시끄럽지 않게 한다.
-          stopIntroPad(0.9, Math.max(0, delayLeft + leadInSec - 0.2));
+          stopIntroPad(0.9, Math.max(0, leadInSec - 0.2));
           // 재생 중 AudioContext가 OS에 의해 멈추면 소리 없이
           // 멘트 단계만 흘러간다. 감시해서 다른 채널로 넘긴다.
           let stalledChecks = 0;
@@ -1928,9 +1557,7 @@ export function App() {
             }
           }, 250);
           safetyTimer = pauseAwareTimeout(
-            (delayLeft + leadInSec) * 1000 +
-              Math.max(0, readyBuffer.duration - offsetNow) * 1000 +
-              5000,
+            leadInSec * 1000 + readyBuffer.duration * 1000 + 5000,
             finish,
           );
         });
@@ -1942,12 +1569,8 @@ export function App() {
         try {
           const audio = ensureMentAudio();
           audio.muted = false;
-          const { delayLeft, offsetNow } = timingNow();
-          // <audio> 채널은 seek+play가 소리로 붙기까지 시간이
-          // 걸린다. 싱크 중에는 그만큼 앞 위치부터 시작한다.
-          const startOffset =
-            (fallbackOffset ?? offsetNow) +
-            (opts?.syncCompensate && delayLeft <= 0 ? 0.3 : 0);
+          // WebAudio가 멈춰 넘어온 경우에만 들린 위치부터 잇는다.
+          const startOffset = fallbackOffset ?? 0;
           mentChannelRef.current = "element";
           const result = await new Promise<"ok" | "blocked" | "failed">(
             (resolve) => {
@@ -1971,7 +1594,6 @@ export function App() {
               if (started || done) return;
               started = true;
               if (Number.isFinite(audio.duration) && audio.duration > 0) {
-                mentDurationRef.current = audio.duration;
                 if (startOffset >= audio.duration - 0.05) {
                   finish("ok");
                   return;
@@ -2037,12 +1659,7 @@ export function App() {
                 begin();
               }
             };
-            if (delayLeft > 0.03) {
-              mentDelayTimerRef.current = window.setTimeout(
-                startFallback,
-                delayLeft * 1000,
-              );
-            } else if (audio.readyState >= 1) {
+            if (audio.readyState >= 1) {
               startFallback();
             } else {
               audio.onloadedmetadata = startFallback;
@@ -2067,11 +1684,8 @@ export function App() {
       text: string,
       audioUrl: string | null,
       _voiceError?: string | null,
-      offsetSec = 0,
-      delaySec = 0,
       opts?: {
         cacheKey?: string | null;
-        syncCompensate?: boolean;
         respectPause?: boolean;
       },
     ) => {
@@ -2085,13 +1699,13 @@ export function App() {
         setNotice("멘트 음성 재생이 막혔어요. 화면을 한 번 눌러주세요.");
         // 소리가 막힌 동안에도 멘트 길이를 예상해 기다렸다가
         // 곡으로 넘어간다. 화면을 누르면 그 위치부터 다시 나온다.
-        const waitSec = Math.min(35, Math.max(2, text.length / 7 - offsetSec));
+        const waitSec = Math.min(35, Math.max(2, text.length / 7));
         await new Promise((resolve) =>
           window.setTimeout(resolve, waitSec * 1000),
         );
       };
       if (audioUrl) {
-        const result = await playMentAudio(audioUrl, offsetSec, delaySec, opts);
+        const result = await playMentAudio(audioUrl, opts);
         if (result === "ok") {
           setNeedSoundTap(false);
           return;
@@ -2105,12 +1719,7 @@ export function App() {
         try {
           const made = await api.synthesizeMentAudio({ text, voice: choice });
           if (made.audioUrl) {
-            const retry = await playMentAudio(
-              made.audioUrl,
-              offsetSec,
-              0,
-              opts,
-            );
+            const retry = await playMentAudio(made.audioUrl, opts);
             if (retry === "ok") {
               setNeedSoundTap(false);
               setNotice("");
@@ -2139,12 +1748,7 @@ export function App() {
         });
         if (made.audioUrl) {
           setNotice("");
-          const result = await playMentAudio(
-            made.audioUrl,
-            offsetSec,
-            delaySec,
-            opts,
-          );
+          const result = await playMentAudio(made.audioUrl, opts);
           if (result === "ok") {
             setNeedSoundTap(false);
             return;
@@ -2204,7 +1808,6 @@ export function App() {
       setNotice("");
       void runSegmentRef.current?.(segment, {
         resume: null,
-        mentOffsetSec: 0,
       }).catch(() => undefined);
       return;
     }
@@ -2316,21 +1919,6 @@ export function App() {
           dur: Number.isFinite(audio.duration) ? audio.duration : 0,
         };
         setProgress({ ...timeRef.current });
-        // 화면이 꺼지면 인터벌 타이머가 늦어진다. 재생 중에는
-        // timeupdate가 계속 오므로, 여기서도 싱크 폴링/하트비트를
-        // 10초 간격으로 돌려 존재 기록과 전환 추적이 끊기지 않게 한다.
-        if (
-          followingRef.current &&
-          Date.now() - lastSyncPollAtRef.current > 10000
-        ) {
-          void syncPollRef.current?.();
-        } else if (
-          broadcastingRef.current &&
-          !followingRef.current &&
-          Date.now() - lastSyncHeartbeatAtRef.current > 10000
-        ) {
-          syncHeartbeat();
-        }
       };
       audio.onloadedmetadata = () => {
         if (!previewModeRef.current) return;
@@ -2458,7 +2046,7 @@ export function App() {
       songAudioRef.current = audio;
     }
     return songAudioRef.current;
-  }, [prepareSongAudio, localSongPositionSec, markDirectSounded, syncHeartbeat]);
+  }, [prepareSongAudio, localSongPositionSec, markDirectSounded]);
   const ensureSongAudioRef = useRef(ensureSongAudio);
   ensureSongAudioRef.current = ensureSongAudio;
 
@@ -2482,11 +2070,10 @@ export function App() {
       url: string,
       isFull: boolean,
       startAtSec = 0,
-      delaySec = 0,
     ) => {
       // 곡 소리가 나기 시작하면 오프닝 배경음은 접는다(멘트 없이
       // 곡으로 바로 온 경우 포함). 패드가 없으면 아무 일도 없다.
-      stopIntroPad(0.9, Math.max(0, delaySec - 0.2));
+      stopIntroPad(0.9);
       clearWatchdog();
       setEmbed(null);
       loadedIdRef.current = null;
@@ -2578,11 +2165,7 @@ export function App() {
           });
         });
       };
-      if (delaySec > 0.03) {
-        window.setTimeout(attemptPlay, delaySec * 1000);
-      } else {
-        attemptPlay();
-      }
+      attemptPlay();
       // 재생이 시작되지도, 오류가 나지도 않고 멈추는 경우를 잡는다.
       // 10초 안에 소리가 안 나면 다음 채널로 자동 전환한다.
       watchdogRef.current.push(
@@ -2610,7 +2193,7 @@ export function App() {
             setPlayerLabel("재생 대기 중");
             setNeedSoundTap(true);
           }
-        }, 10000 + Math.max(0, delaySec) * 1000),
+        }, 10000),
       );
     },
     [
@@ -2697,7 +2280,6 @@ export function App() {
       opts?: {
         fullWaitMs?: number;
         startAtSec?: number;
-        delaySec?: number;
         // 직접 누른 곡의 전곡이 아직 준비 안 됐을 때: 다음 멘트
         // 생성을 곡이 소리 날 때까지 미룬다. 같이 돌리면 서버
         // 자원을 나눠 써 전곡 준비가 더 늦어지고, 곡이 실패하면
@@ -2707,47 +2289,28 @@ export function App() {
       },
     ) => {
       const startAtSec = Math.max(0, opts?.startAtSec ?? 0);
-      const delaySec = Math.max(0, opts?.delaySec ?? 0);
-      // 곡 발사 예고: 실제로 소리가 나기 전에 발사 시각을 먼저
-      // 기록한다. 싱크 기기는 그 시각에 발사하거나, 늦게 보면
-      // 발사 시각 기준 위치로 점프한다. 따라가는 중이면
-      // announceSync가 알아서 건너뛴다.
-      const announceSongStart = (startSong: Song, atSec: number, delay: number) => {
-        announceSync({
-          status: "live",
-          phase: "song",
-          segment: songToSyncSegment(startSong),
-          phaseStartedAt: Math.round(serverNowMs() + delay * 1000 - atSec * 1000),
-          durationMs: null,
-          pausedPositionMs: null,
-        });
-      };
       setCurrent(song);
       currentSongRef.current = song;
-      // 지금 트는 곡이 현재 구간이다. 직접 누른 곡 뒤에도 옛
-      // 구간이 남아 있으면 다음 예고가 마지막 곡으로 되돌아간다.
-      // 멘트 구간 곡이면 songToSyncSegment가 그 구간을 그대로 준다.
-      currentSegmentRef.current = songToSyncSegment(song);
+      // 멘트 구간 곡이 아니면 현재 구간을 비운다. 직접 누른 곡
+      // 뒤에 옛 멘트 구간이 남아 있으면 안 된다.
+      if (
+        currentSegmentRef.current &&
+        (currentSegmentRef.current.songTitle !== song.title ||
+          (currentSegmentRef.current.videoId ?? null) !== (song.videoId ?? null))
+      ) {
+        currentSegmentRef.current = null;
+      }
       previewUpgradeDoneRef.current = null;
       setProgress({ cur: startAtSec, dur: 0 });
       setNotice("");
-      // 곡 발사 예고를 먼저 보내고 다음 멘트 준비는 그 뒤에 건다.
-      // 준비 생성이 먼저 서버를 붙잡으면 예고가 밀려 싱크 기기가
-      // 마지막 곡을 계속 재생한다.
+      // 곡 재생을 걸고 다음 멘트 준비는 그 뒤에 건다.
       if (!opts?.deferPrefetchUntilPlaying) {
         window.setTimeout(() => startPrefetch(true), 0);
       }
       const token = ++playTokenRef.current;
       if (!forceVideo && !showVideoRef.current) {
         if (song.songAudioUrl) {
-          announceSongStart(song, startAtSec, delaySec);
-          playSongAudio(
-            song,
-            playableSongUrl(song.songAudioUrl),
-            true,
-            startAtSec,
-            delaySec,
-          );
+          playSongAudio(song, playableSongUrl(song.songAudioUrl), true, startAtSec);
           return;
         }
         if (song.videoId) {
@@ -2760,9 +2323,8 @@ export function App() {
           });
           const waitMs = opts?.fullWaitMs ?? (song.previewUrl ? 15000 : 20000);
           const fallback = () => {
-            announceSongStart(song, startAtSec, delaySec);
             if (song.previewUrl && startAtSec < 25) {
-              playSongAudio(song, song.previewUrl, false, startAtSec, delaySec);
+              playSongAudio(song, song.previewUrl, false, startAtSec);
             } else {
               candidatesRef.current = [videoId, ...(song.altVideoIds ?? [])];
               loadCandidate(0, startAtSec);
@@ -2780,7 +2342,6 @@ export function App() {
               setCurrent(ready);
               setNotice("");
               const atSec = Math.max(0, localSongPositionSec());
-              announceSongStart(ready, atSec, 0);
               playSongAudio(ready, playableSongUrl(audioUrl), true, atSec);
             });
           };
@@ -2798,15 +2359,6 @@ export function App() {
           setPlaying(false);
           setPlayerLabel("전곡 준비 중…");
           setNotice("전곡 음원을 받는 중이에요. 잠시만 기다려주세요.");
-          // 전곡을 받는 동안은 대기 예고. 싱크 기기도 같은 곡을
-          // 준비하며 기다리고, 발사 예고가 오면 같이 시작한다.
-          announceSync({
-            status: "live",
-            phase: "waiting",
-            segment: songToSyncSegment(song),
-            phaseStartedAt: null,
-            pausedPositionMs: null,
-          });
           void (async () => {
             const audioUrl = await Promise.race([
               prep,
@@ -2820,14 +2372,7 @@ export function App() {
               currentSongRef.current = ready;
               setCurrent(ready);
               setNotice("");
-              announceSongStart(ready, startAtSec, delaySec);
-              playSongAudio(
-                ready,
-                playableSongUrl(audioUrl),
-                true,
-                startAtSec,
-                delaySec,
-              );
+              playSongAudio(ready, playableSongUrl(audioUrl), true, startAtSec);
             } else {
               fallback();
               switchWhenReady();
@@ -2836,15 +2381,13 @@ export function App() {
           return;
         }
         if (song.previewUrl && startAtSec < 25) {
-          announceSongStart(song, startAtSec, delaySec);
-          playSongAudio(song, song.previewUrl, false, startAtSec, delaySec);
+          playSongAudio(song, song.previewUrl, false, startAtSec);
           return;
         }
       }
       if (!song.videoId) {
         if (song.previewUrl) {
-          announceSongStart(song, startAtSec, delaySec);
-          playSongAudio(song, song.previewUrl, false, startAtSec, delaySec);
+          playSongAudio(song, song.previewUrl, false, startAtSec);
           return;
         }
         setPlaying(false);
@@ -2853,18 +2396,14 @@ export function App() {
         return;
       }
       candidatesRef.current = [song.videoId, ...(song.altVideoIds ?? [])];
-      announceSongStart(song, startAtSec, 0);
       loadCandidate(0, startAtSec);
     },
     [
-      announceSync,
       loadCandidate,
       playSongAudio,
       playableSongUrl,
       prepareSongAudio,
       sendCommand,
-      serverNowMs,
-      songToSyncSegment,
       startPrefetch,
       stopPreview,
       localSongPositionSec,
@@ -2882,27 +2421,18 @@ export function App() {
     downloadFailed: segment.songDownloadFailed,
   }), []);
 
-  // 구간 하나를 실행한다: 멘트 -> 곡. 호스트면 멘트 발사 시각을
-  // 먼저 예고하고 그 시각에 맞춰 시작한다. 싱크를 따라가는
-  // 기기도 같은 구간을 예고된 위치/시각으로 실행한다.
+  // 구간 하나를 실행한다: 멘트 -> 곡.
   const runSegment = useCallback(
     async (
       segment: Segment,
       opts?: {
         resume?: ResumeState | null;
-        mentOffsetSec?: number;
         // 기록 멘트를 직접 눌러 방송을 여는 경우. 목소리를 꺼 둔
         // 상태여도 누른 멘트 자체는 들려준다.
         forceMent?: boolean;
-        mentDelaySec?: number;
-        songDelaySec?: number;
-        // 싱크를 따라가는 기기면 멘트 로딩 지연만큼 시작 위치를
-        // 앞당겨 호스트 멘트 위치에 붙는다.
-        syncCompensate?: boolean;
       },
     ) => {
       const run = ++mentRunRef.current;
-      const syncCompensate = opts?.syncCompensate ?? followingRef.current;
       // 새 구간이 시작되면 이전 멘트에 걸어 둔 일시정지는 푼다.
       // 다음곡·채팅처럼 명시적으로 넘어온 멘트까지 멈춰 있으면
       // 안 된다.
@@ -2935,29 +2465,7 @@ export function App() {
         corner: segment.corner,
         createdAt: new Date().toISOString(),
       });
-      const mentOffsetSec = Math.max(0, opts?.mentOffsetSec ?? 0);
-      // 멘트 발사 예고: 소리가 나가기 전에 발사 시각을 먼저
-      // 기록하고 그 시각에 맞춰 시작한다. 싱크 기기는 약속
-      // 시각에 발사하거나, 늦게 보면 그 위치로 점프한다.
-      const mentDelaySec = Math.max(
-        0,
-        opts?.mentDelaySec ?? SYNC_MENT_LEAD_MS / 1000,
-      );
-      mentDurationRef.current = 0;
-      announceSync({
-        status: "live",
-        phase: "ment",
-        segment,
-        phaseStartedAt: Math.round(
-          serverNowMs() + mentDelaySec * 1000 - mentOffsetSec * 1000,
-        ),
-        durationMs: Math.round(
-          Math.min(75, Math.max(4, segment.ment.length / 6 + 1.5)) * 1000,
-        ),
-        pausedPositionMs: null,
-      });
-      mentPhaseStartRef.current =
-        Date.now() + mentDelaySec * 1000 - mentOffsetSec * 1000;
+      mentPhaseStartRef.current = Date.now();
       playTokenRef.current += 1;
       userPausedRef.current = true;
       stopPreview();
@@ -2981,20 +2489,16 @@ export function App() {
       }
       setPlayerLabel("멘트 중");
       setProgress({
-        cur: mentOffsetSec,
+        cur: 0,
         dur: Math.min(75, Math.max(4, segment.ment.length / 6 + 1.5)),
       });
       if (liveRef.current.voiceChoice === "off" && !opts?.forceMent) {
-        await new Promise((resolve) =>
-          window.setTimeout(resolve, 500 + mentDelaySec * 1000),
-        );
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
       } else if (opts?.forceMent && segment.audioUrl) {
-        const result = await playMentAudio(
-          segment.audioUrl,
-          mentOffsetSec,
-          mentDelaySec,
-          { cacheKey: segment.audioBlobKey, syncCompensate, respectPause: true },
-        );
+        const result = await playMentAudio(segment.audioUrl, {
+          cacheKey: segment.audioBlobKey,
+          respectPause: true,
+        });
         if (result === "blocked") {
           setNeedSoundTap(true);
           setNotice("멘트 음성 재생이 막혔어요. 화면을 한 번 눌러주세요.");
@@ -3002,14 +2506,10 @@ export function App() {
           setNotice("멘트 음성을 재생하지 못했어요. 곡으로 넘어가요.");
         }
       } else {
-        await speak(
-          segment.ment,
-          segment.audioUrl,
-          segment.voiceError,
-          mentOffsetSec,
-          mentDelaySec,
-          { cacheKey: segment.audioBlobKey, syncCompensate, respectPause: true },
-        );
+        await speak(segment.ment, segment.audioUrl, segment.voiceError, {
+          cacheKey: segment.audioBlobKey,
+          respectPause: true,
+        });
       }
       // 멘트 일시정지 중에는 곡으로 넘어가지 않는다. 재개 후
       // 멘트가 끝나면 평소대로 곡이 이어진다.
@@ -3021,22 +2521,11 @@ export function App() {
         await new Promise((resolve) => window.setTimeout(resolve, 200));
       }
       if (run !== mentRunRef.current || !broadcastingRef.current) return;
-      // 곡 발사도 예고 시각에 맞춘다. 호스트는 playSong이 발사
-      // 시각을 예고하고, 싱크 기기는 멘트 종료에 같은 지연을
-      // 더해 같은 시각에 곡을 시작한다.
-      const songDelaySec = Math.max(
-        0,
-        opts?.songDelaySec ?? SYNC_SONG_LEAD_MS / 1000,
-      );
       if (segment.playSong && segment.songTitle) {
         phaseRef.current = "song";
         userPausedRef.current = false;
-        if (followingRef.current) {
-          appliedSyncRef.current = `live|song|${syncSegmentKey(segment)}`;
-        }
         playSong(segmentToSong(segment), false, {
           fullWaitMs: segment.songAudioUrl ? 0 : 10000,
-          delaySec: songDelaySec,
           // 직접 눌러 연 방송의 곡이면 소리가 날 때까지 다음
           // 멘트 준비를 미룬다(누른 곡이 먼저다).
           deferPrefetchUntilPlaying:
@@ -3050,34 +2539,23 @@ export function App() {
         playSong(opts.resume.song, false, {
           startAtSec: opts.resume.positionSec,
           fullWaitMs: 0,
-          delaySec: songDelaySec,
         });
       } else {
         phaseRef.current = "idle";
         setPlayerLabel("대기 중");
-        announceSync({
-          status: "live",
-          phase: "waiting",
-          segment,
-          phaseStartedAt: null,
-          pausedPositionMs: null,
-        });
       }
     },
     [
-      announceSync,
       playMentAudio,
       playSong,
       preloadMentAudio,
       prepareSongAudio,
       segmentToSong,
       sendCommand,
-      serverNowMs,
       setMentPaused,
       setNeedSoundTap,
       speak,
       stopPreview,
-      syncSegmentKey,
     ],
   );
   runSegmentRef.current = runSegment as typeof runSegmentRef.current;
@@ -3126,13 +2604,6 @@ export function App() {
       // 답장이 곡 없이 끝나거나 실패하면 그때 이어서 만든다.
       if (intent === "advance" && chatPendingRef.current) {
         setBusy("DJ가 다음 곡을 고르는 중…");
-        announceSync({
-          status: "live",
-          phase: "waiting",
-          segment: currentSegmentRef.current,
-          phaseStartedAt: null,
-          pausedPositionMs: null,
-        });
         const waitStart = Date.now();
         while (
           chatPendingRef.current &&
@@ -3178,19 +2649,6 @@ export function App() {
         setNextMentState("");
       }
       setBusy(intent === "start" ? "DJ가 방송을 여는 중…" : "DJ가 다음 곡을 고르는 중…");
-      // 생성 중 예고. 다른 기기는 싱크 버튼으로 합류해 멘트
-      // 발사 예고를 기다릴 수 있다. 다음곡 준비 중에는 지금
-      // 곡이 계속 흐르므로 구간은 현재 구간 그대로 둔다.
-      announceSync({
-        status: "live",
-        phase: intent === "next" && phaseRef.current === "song" ? "song" : "waiting",
-        segment: currentSegmentRef.current,
-        phaseStartedAt:
-          intent === "next" && phaseRef.current === "song"
-            ? syncSnapshotRef.current.phaseStartedAt
-            : null,
-        pausedPositionMs: null,
-      });
       try {
         // 생성하는 동안 주제가 바뀌면(설정에서 직접 변경 등) 옛
         // 주제로 만든 구간은 버리고 새 주제로 다시 만든다.
@@ -3286,7 +2744,6 @@ export function App() {
             setBroadcasting(false);
             liveRef.current.broadcasting = false;
             phaseRef.current = "idle";
-            announceSyncStop();
             setNotice(
               "방송을 열지 못했어요. 방송 시작을 다시 눌러주세요.",
             );
@@ -3298,7 +2755,7 @@ export function App() {
         if (myFetch === fetchSeqRef.current) setBusy("");
       }
     },
-    [announceSync, announceSyncStop, revealWithRetry, runSegment, serverVoice],
+    [revealWithRetry, runSegment, serverVoice],
   );
   const fetchAndRunRef = useRef(fetchAndRun);
   fetchAndRunRef.current = fetchAndRun;
@@ -3332,51 +2789,12 @@ export function App() {
       return;
     }
     if (phaseRef.current === "song") {
-      if (followingRef.current) {
-        // 싱크 기기는 다음 멘트를 만들지 않는다. 호스트가 예고한
-        // 다음 멘트가 있으면 약속대로 바로 발사하고, 없으면
-        // 발사 예고를 기다린다(폴링이 곧 가져온다).
-        const pending = pendingSyncRef.current;
-        if (pending) {
-          pendingSyncRef.current = null;
-          appliedSyncRef.current = `live|ment|${syncSegmentKey(pending.segment)}`;
-          setPlayerLabel("멘트 중");
-          // 멘트 발사 시각은 호스트 곡 종료 예정 시각(pendingStartsAt)
-          // + 멘트 리드다. 이 기기 곡이 늦게 끝났으면 그만큼 대기를
-          // 줄여 호스트 멘트 시작에 맞춘다. 고정 대기를 쓰면 곡에서
-          // 생긴 지연이 멘트·다음 곡까지 그대로 이어진다.
-          const mentDelaySec = pending.startsAt
-            ? Math.min(
-                3,
-                Math.max(
-                  0,
-                  (pending.startsAt + SYNC_MENT_LEAD_MS - serverNowMs()) /
-                    1000,
-                ),
-              )
-            : Math.max(
-                0,
-                SYNC_MENT_LEAD_MS / 1000 - SYNC_JOIN_COMPENSATION_SEC,
-              );
-          void runSegmentRef.current?.(pending.segment, {
-            mentDelaySec,
-            songDelaySec: SYNC_SONG_LEAD_MS / 1000,
-            forceMent: !!pending.segment.audioUrl,
-            syncCompensate: true,
-          }).catch(() => undefined);
-        } else {
-          phaseRef.current = "waiting";
-          setPlayerLabel("다음 멘트 대기 중…");
-          void syncPollRef.current?.();
-        }
-        return;
-      }
       if (retryDirectSong()) return;
       directPlayRef.current = null;
       setPlayerLabel("곡 종료");
       void fetchAndRunRef.current("advance");
     }
-  }, [clearWatchdog, retryDirectSong, serverNowMs, setNeedSoundTap, syncSegmentKey]);
+  }, [clearWatchdog, retryDirectSong, setNeedSoundTap]);
   const handleEndedRef = useRef(handleEnded);
   handleEndedRef.current = handleEnded;
   handleEndedRef2.current = handleEnded;
@@ -3393,13 +2811,6 @@ export function App() {
       }
       setPlaying(false);
       setPlayerLabel("재생 불가");
-      if (followingRef.current) {
-        // 싱크 중에는 다음 곡을 만들지 않고 호스트 예고를 기다린다.
-        phaseRef.current = "waiting";
-        setPlayerLabel("다음 멘트 대기 중…");
-        void syncPollRef.current?.();
-        return;
-      }
       if (broadcastingRef.current) {
         // 직접 누른 곡이면 다음 곡으로 넘기기 전에 한 번 더 튼다.
         if (retryDirectSong()) return;
@@ -3691,41 +3102,6 @@ export function App() {
   }, [messages.length, lastMessageId, pendingMent?.id, busy, layout]);
 
   // ---------- 컨트롤 ----------
-  // 싱크 해제(상태만). 재생을 멈출지는 호출 쪽이 정한다.
-  const leaveSyncState = () => {
-    followingRef.current = false;
-    setSyncFollowing(false);
-    appliedSyncRef.current = null;
-    pendingSyncRef.current = null;
-    syncApplySeqRef.current += 1;
-  };
-  // 이 기기에서 직접 조작(다음곡·채팅·직접 재생·일시정지 등)하면
-  // 싱크에서 빠져나와 이 기기 방송으로 진행한다. 호스트 방송은
-  // 그대로 계속된다.
-  const leaveSyncForLocalAction = () => {
-    if (!followingRef.current) return;
-    leaveSyncState();
-    // 해제 직후 호스트 기록을 다시 확인한다. 이 기기 방송이
-    // 켜져 있는 동안은 싱크 버튼이 숨고, 방송을 종료하면
-    // 감지 설정이 켜진 기기에서 버튼이 다시 생긴다.
-    void syncPollRef.current?.();
-  };
-  // 미리듣기·멘트 다시 듣기처럼 곡을 잠시 멈췄다 이어 트는 경우,
-  // 발사 시각 앵커를 실제 위치로 다시 예고한다.
-  const announceResumeAnchor = () => {
-    if (!broadcastingRef.current || followingRef.current) return;
-    if (phaseRef.current !== "song") return;
-    announceSync({
-      status: "live",
-      phase: "song",
-      segment: currentSongRef.current
-        ? songToSyncSegment(currentSongRef.current)
-        : currentSegmentRef.current,
-      phaseStartedAt: Math.round(serverNowMs() - localSongPositionSec() * 1000),
-      pausedPositionMs: null,
-    });
-  };
-
   const startBroadcast = async () => {
     // 연속 클릭 방지: 기준 복원을 기다리기 전에 방송 중으로 잡아
     // 버튼을 종료로 바꾸고, 두 번째 시작은 무시한다.
@@ -3745,18 +3121,6 @@ export function App() {
     setBusy("DJ가 방송을 여는 중…");
     discardPrefetch();
     cancelNextPrep();
-    // 방송을 여는 순간부터 존재를 예고한다. 다른 기기에 싱크
-    // 버튼이 생기고, 멘트 발사 예고를 기다려 합류할 수 있다.
-    announceSync({
-      status: "live",
-      phase: "waiting",
-      segment: null,
-      pendingSegment: null,
-      pendingStartsAt: null,
-      phaseStartedAt: null,
-      durationMs: null,
-      pausedPositionMs: null,
-    });
     await ensureCriteria();
     // 기다리는 동안 종료했거나 다시 시작했으면 이 시작은 무효다.
     if (token !== intentSeqRef.current || !broadcastingRef.current) return;
@@ -3796,28 +3160,13 @@ export function App() {
   };
 
   const stopBroadcast = () => {
-    if (followingRef.current) {
-      // 싱크 중 종료는 이 기기만 빠진다. 호스트 방송은 계속되고
-      // 싱크 버튼이 다시 생겨 언제든 재합류할 수 있다.
-      leaveSyncState();
-      stopLocalBroadcast();
-      setNotice("싱크를 해제했어요. 다른 기기 방송은 계속돼요.");
-      // 호스트 재생 기록을 다시 확인해 싱크 버튼을 바로 되살린다.
-      void syncPollRef.current?.();
-      return;
-    }
-    // 종료를 예고해 다른 기기 싱크 버튼이 바로 사라지게 한다.
-    announceSyncStop();
     stopLocalBroadcast();
-    // 다른 기기가 방송 중이면 싱크 버튼이 다시 생기게 확인한다.
-    void syncPollRef.current?.();
   };
 
   // 다음곡: 준비된 멘트가 있으면 바로, 없으면 현재 곡이 흐르는
-  // 동안 다음 멘트를 만들어 준비되는 순간 이 기기만 전환한다.
+  // 동안 다음 멘트를 만들어 준비되는 순간 전환한다.
   const nextSong = async (genreOverride?: Genre) => {
     unlockAudio();
-    leaveSyncForLocalAction();
     // 멈춘 상태에서 다음곡으로 방송을 여는 경우도 첫 멘트 전
     // 공백이라 방송 시작과 같은 오프닝 배경음을 깐다. 이미
     // 방송 중이면 현재 곡이 흐르므로 깔지 않는다.
@@ -3880,11 +3229,10 @@ export function App() {
   // 시작되는 셈이라, 기기가 바뀌어도 누른 곡부터 나와야 한다.
   const playDirectSong = async (song: Song, withVideo = false) => {
     unlockAudio();
-    leaveSyncForLocalAction();
     // 누른 순간이 최신 조작이다. 연달아 다른 곡 버튼을 누르면
     // 마지막에 누른 곡만 남고, 먼저 누른 곡의 늦은 처리가
     // 그 곡을 덮지 않는다.
-    const token = ++intentSeqRef.current;
+    intentSeqRef.current += 1;
     fetchSeqRef.current += 1;
     setBusy("");
     broadcastingRef.current = true;
@@ -3908,20 +3256,7 @@ export function App() {
       sounded: false,
       retried: false,
     };
-    currentSegmentRef.current = songToSyncSegment(song);
-    // 곡 발사 예고를 다음 멘트 생성보다 먼저 보낸다. 생성이
-    // 서버를 오래 붙잡으면 예고와 싱크 폴링이 밀려, 다른
-    // 기기는 누른 곡으로 바뀌지 않고 마지막 곡만 계속 튼다.
-    announceSync({
-      status: "live",
-      phase: "song",
-      segment: currentSegmentRef.current,
-      pendingSegment: null,
-      pendingStartsAt: null,
-      phaseStartedAt: Math.round(serverNowMs() + SYNC_SONG_LEAD_MS),
-      durationMs: null,
-      pausedPositionMs: null,
-    });
+    currentSegmentRef.current = null;
     // 직접 튼 곡도 최근 재생 목록에 쌓아, 이어지는 선곡이 최근
     // 50곡 안에서 같은 곡을 다시 고르지 않게 한다.
     if (song.title) {
@@ -3939,22 +3274,8 @@ export function App() {
     // 누른 곡 재생 자체가 늦어지면 안 된다. 다음 멘트 준비는
     // 복원이 끝난 뒤에만 시작되게 startPrefetch가 막는다.
     void ensureCriteria();
-    // 다음 멘트 준비는 예고가 싱크 기기에 닿을 시간을 준 뒤에
-    // 시작한다. 그전까지는 안전망 인터벌도 준비를 걸지 않는다.
-    directPrefetchNotBeforeRef.current = Date.now() + 6000;
-    if (directPrefetchTimerRef.current !== null) {
-      window.clearTimeout(directPrefetchTimerRef.current);
-    }
-    directPrefetchTimerRef.current = window.setTimeout(() => {
-      directPrefetchTimerRef.current = null;
-      if (token !== intentSeqRef.current) return;
-      if (!broadcastingRef.current || phaseRef.current !== "song") return;
-      startPrefetch(true);
-    }, 6000);
     playSong(song, withVideo, {
       fullWaitMs: song.songAudioUrl ? 0 : 15000,
-      // 발사 시각을 예고하고 그 시각에 맞춰 시작한다.
-      delaySec: SYNC_SONG_LEAD_MS / 1000,
       deferPrefetchUntilPlaying: true,
     });
   };
@@ -4225,40 +3546,15 @@ export function App() {
 
   const togglePlayPause = async () => {
     unlockAudio();
-    // 싱크 중 직접 일시정지/건너뛰기는 이 기기만 싱크에서 빠진다.
-    // 다시 맞추려면 상단 싱크 버튼을 누르면 현재 위치로 재합류한다.
-    leaveSyncForLocalAction();
     if (phaseRef.current === "ment") {
       // 멘트 중 일시정지는 멘트 자체를 멈춘다. 곡으로 넘어가지
       // 않고, 다시 누르면 멈춘 위치부터 멘트가 이어진다.
-      const segment = currentSegmentRef.current;
       if (mentPausedRef.current) {
-        const posSec = mentPositionSec();
         resumeMent();
         setPlayerLabel("멘트 중");
-        // 재개 예고: 발사 시각을 멘트 위치 기준으로 다시 잡아
-        // 싱크 기기가 같은 위치부터 이어 듣는다.
-        announceSync({
-          status: "live",
-          phase: "ment",
-          segment,
-          phaseStartedAt: Math.round(serverNowMs() - posSec * 1000),
-          pausedPositionMs: null,
-        });
       } else {
         pauseMent();
         setPlayerLabel("멘트 일시정지");
-        // 일시정지 예고: 싱크 기기도 같은 멘트 위치에서 멈춘다.
-        announceSync({
-          status: "paused",
-          phase: "ment",
-          segment,
-          pausedPositionMs: Math.round(mentPositionSec() * 1000),
-          durationMs:
-            mentDurationRef.current > 0
-              ? Math.round(mentDurationRef.current * 1000)
-              : syncSnapshotRef.current.durationMs,
-        });
       }
       return;
     }
@@ -4269,19 +3565,6 @@ export function App() {
       else sendCommand("pauseVideo");
       setPlaying(false);
       setPlayerLabel("일시정지");
-      // 일시정지 예고: 싱크 기기도 같은 위치에서 멈춘다.
-      announceSync({
-        status: "paused",
-        phase: "song",
-        segment: currentSongRef.current
-          ? songToSyncSegment(currentSongRef.current)
-          : currentSegmentRef.current,
-        pausedPositionMs: Math.round(localSongPositionSec() * 1000),
-        durationMs:
-          timeRef.current.dur > 0
-            ? Math.round(timeRef.current.dur * 1000)
-            : syncSnapshotRef.current.durationMs,
-      });
       return;
     }
     if (phaseRef.current === "paused") {
@@ -4295,19 +3578,6 @@ export function App() {
       }
       setPlaying(true);
       setPlayerLabel("재생 중");
-      // 재개 예고: 발사 시각을 지금 위치 기준으로 다시 잡아
-      // 싱크 기기가 같은 위치부터 이어 재생한다.
-      announceSync({
-        status: "live",
-        phase: "song",
-        segment: currentSongRef.current
-          ? songToSyncSegment(currentSongRef.current)
-          : currentSegmentRef.current,
-        phaseStartedAt: Math.round(
-          serverNowMs() - localSongPositionSec() * 1000,
-        ),
-        pausedPositionMs: null,
-      });
       return;
     }
     if (!displaySong?.videoId && !displaySong?.previewUrl) return;
@@ -4346,14 +3616,12 @@ export function App() {
       if (wasPlaying) {
         if (wasPreview && songAudioRef.current) { songAudioRef.current.muted = false; songAudioRef.current.play().catch(() => undefined); }
         else sendCommand("playVideo");
-        announceResumeAnchor();
       }
     }
   };
 
   const playMentFromMessage = async (m: Msg) => {
     unlockAudio();
-    leaveSyncForLocalAction();
     let audioUrl = m.audioUrl;
     if (!audioUrl) {
       // 음성 없이 기록된 멘트(생성 실패)는 지금 만들어 붙인다.
@@ -4462,7 +3730,6 @@ export function App() {
     if (wasPlaying) {
       if (wasPreview && songAudioRef.current) { songAudioRef.current.muted = false; songAudioRef.current.play().catch(() => undefined); }
       else sendCommand("playVideo");
-      announceResumeAnchor();
     }
   };
 
@@ -4550,8 +3817,6 @@ export function App() {
     const text = chatText.trim();
     if (!text || chatMutation.isPending) return;
     unlockAudio();
-    // 채팅 답장은 이 기기 방송으로 진행한다. 싱크 중이면 빠진다.
-    leaveSyncForLocalAction();
     directPlayRef.current = null;
     // 답장이 주제를 바꿀 수 있으니, 답장이 올 때까지 다음 멘트
     // 준비를 멈추고 기존 준비분도 버린다. 안 그러면 안전망이
@@ -4595,7 +3860,6 @@ export function App() {
   // 주제 변경/해제 시 옛 주제로 준비해 둔 다음 멘트를 버린다.
   // 재생 중이면 인터벌 안전망이 새 방향으로 다시 준비한다.
   const applyTopic = (next: string | null) => {
-    leaveSyncForLocalAction();
     criteriaDirtyRef.current = true;
     discardPrefetch();
     cancelNextPrep();
@@ -4616,8 +3880,6 @@ export function App() {
   const clearMutation = useMutation({
     mutationFn: () => api.clearHistory({}),
     onSuccess: () => {
-      leaveSyncState();
-      announceSyncStop();
       intentSeqRef.current += 1;
       fetchSeqRef.current += 1;
       directPlayRef.current = null;
@@ -4636,393 +3898,6 @@ export function App() {
     },
     onError: () => setNotice("기록을 지우지 못했어요."),
   });
-
-  // ---- 싱크 따라가기 (팔로워 쪽) ----
-  // 호스트 예고와 내 재생 위치가 어긋나면 조금씩 당겨 맞춘다.
-  // 크게 어긋나면 그 위치로 점프한다. 합류 직후 재생 시작
-  // 지연으로 생기는 약 0.5초 오차는 속도 보정만으로는 한참
-  // 걸리므로, 0.35초를 넘으면 seek로 바로 당긴다.
-  const correctSyncDrift = (host: SyncHost) => {
-    if (host.status !== "live" || host.phase !== "song" || !host.phaseStartedAt) {
-      return;
-    }
-    if (phaseRef.current !== "song" || userPausedRef.current) return;
-    const expected = (serverNowMs() - host.phaseStartedAt) / 1000;
-    if (expected < 0) return;
-    const local = localSongPositionSec();
-    const diff = expected - local;
-    const audio = songAudioRef.current;
-    if (previewModeRef.current && audio && audio.src) {
-      if (Math.abs(diff) > 0.35 && Number.isFinite(audio.duration) && audio.duration > 0) {
-        try {
-          audio.currentTime = Math.min(
-            Math.max(0, expected + SYNC_SEEK_COMPENSATION_SEC),
-            Math.max(0, audio.duration - 0.05),
-          );
-        } catch {
-          /* seek 불가하면 속도 보정으로 따라간다 */
-        }
-        audio.playbackRate = 1;
-      } else if (Math.abs(diff) > 0.12) {
-        audio.playbackRate = diff > 0 ? 1.04 : 0.96;
-      } else {
-        audio.playbackRate = 1;
-      }
-      if (audio.paused && !audio.ended && !needSoundTapRef.current) {
-        void audio.play().catch(() => undefined);
-      }
-      return;
-    }
-    if (loadedIdRef.current && Math.abs(diff) > 1) {
-      sendCommand("seekTo", [
-        Math.max(0, expected + SYNC_SEEK_COMPENSATION_SEC),
-        true,
-      ]);
-    }
-  };
-  // 곡 합류 뒤 재생이 실제로 붙은 시점에 위치를 다시 재서
-  // 남은 오차를 당긴다. 폴링(2초)만 기다리면 그사이 0.5초
-  // 지연이 그대로 들린다.
-  const scheduleSyncDriftRecheck = (segmentKey: string) => {
-    for (const waitMs of [1200, 3500]) {
-      window.setTimeout(() => {
-        if (!followingRef.current) return;
-        const host = syncHostRef.current;
-        if (!host?.segment) return;
-        if (syncSegmentKey(host.segment) !== segmentKey) return;
-        correctSyncDrift(host);
-      }, waitMs);
-    }
-  };
-
-  // 호스트 예고를 이 기기 재생에 적용한다. 같은 상태가 반복되면
-  // 위치 보정만 하고, 단계가 바뀌면 발사 시각 기준 위치로
-  // 점프하거나 약속 시각에 발사한다.
-  const applySyncHost = async (host: SyncHost | null) => {
-    if (!followingRef.current) return;
-    if (!host) {
-      leaveSyncState();
-      stopLocalBroadcast();
-      setNotice("다른 기기 방송이 종료돼 싱크를 해제했어요.");
-      return;
-    }
-    if (host.pendingSegment) {
-      pendingSyncRef.current = {
-        segment: host.pendingSegment,
-        startsAt: host.pendingStartsAt,
-      };
-      if (host.pendingSegment.audioUrl) {
-        preloadMentAudio(
-          host.pendingSegment.audioUrl,
-          host.pendingSegment.audioBlobKey,
-        );
-      }
-      prepareSongAudio(
-        host.pendingSegment.videoId,
-        host.pendingSegment.songAudioUrl,
-        host.pendingSegment.altVideoIds,
-        { retry: true },
-      );
-    } else {
-      pendingSyncRef.current = null;
-    }
-    const segment = host.segment;
-    const key = segment ? syncSegmentKey(segment) : "";
-    const signature = `${host.status}|${host.phase}|${key}`;
-    if (signature === appliedSyncRef.current) {
-      correctSyncDrift(host);
-      return;
-    }
-    const applySeq = ++syncApplySeqRef.current;
-    appliedSyncRef.current = signature;
-    broadcastingRef.current = true;
-    setBroadcasting(true);
-    liveRef.current.broadcasting = true;
-    directPlayRef.current = null;
-    const elapsedSec = host.phaseStartedAt
-      ? (serverNowMs() - host.phaseStartedAt) / 1000
-      : 0;
-
-    if (host.status === "paused") {
-      userPausedRef.current = true;
-      phaseRef.current = "paused";
-      mentRunRef.current += 1;
-      stopMentAudio();
-      if (segment?.songTitle) {
-        currentSegmentRef.current = segment;
-        const song = segmentToSong(segment);
-        setCurrent(song);
-        currentSongRef.current = song;
-        prepareSongAudio(segment.videoId, segment.songAudioUrl, segment.altVideoIds, {
-          retry: true,
-        });
-        const posSec = (host.pausedPositionMs ?? 0) / 1000;
-        if (
-          previewModeRef.current &&
-          songAudioRef.current?.src &&
-          Math.abs(localSongPositionSec() - posSec) < 2
-        ) {
-          songAudioRef.current.pause();
-        } else if (loadedIdRef.current) {
-          sendCommand("pauseVideo");
-        } else {
-          stopPreview();
-          setEmbed(null);
-          loadedIdRef.current = null;
-        }
-        setProgress({
-          cur: posSec,
-          dur: host.durationMs ? host.durationMs / 1000 : timeRef.current.dur,
-        });
-      }
-      setPlaying(false);
-      setPlayerLabel("일시정지 · 싱크 대기");
-      return;
-    }
-
-    if (host.phase === "ment" && segment) {
-      const mentDurSec = host.durationMs ? host.durationMs / 1000 : 0;
-      if (
-        segment.playSong &&
-        segment.songTitle &&
-        mentDurSec > 0 &&
-        elapsedSec > mentDurSec + 1
-      ) {
-        // 멘트가 이미 끝난 뒤 합류했다. 곡 위치로 바로 점프한다.
-        // 곡은 멘트 종료 + 곡 리드 뒤에 발사됐고, 이 기기 재생
-        // 시작 지연만큼 위치를 앞당긴다.
-        appliedSyncRef.current = `live|song|${key}`;
-        phaseRef.current = "song";
-        userPausedRef.current = false;
-        currentSegmentRef.current = segment;
-        playSong(segmentToSong(segment), false, {
-          startAtSec: Math.max(
-            0,
-            elapsedSec -
-              mentDurSec -
-              SYNC_SONG_LEAD_MS / 1000 +
-              SYNC_JOIN_COMPENSATION_SEC,
-          ),
-          fullWaitMs: 0,
-        });
-        scheduleSyncDriftRecheck(key);
-        return;
-      }
-      void runSegmentRef.current?.(segment, {
-        mentOffsetSec: Math.max(0, elapsedSec),
-        mentDelaySec: Math.max(0, -elapsedSec),
-        songDelaySec: SYNC_SONG_LEAD_MS / 1000,
-        forceMent: !!segment.audioUrl,
-        syncCompensate: true,
-      }).catch(() => undefined);
-      // 호스트가 기록한 멘트 글자가 피드에도 올라오게 한다.
-      window.setTimeout(() => void invalidate(), 1500);
-      return;
-    }
-
-    if (host.phase === "song" && segment?.songTitle) {
-      let readySegment = segment;
-      if (!segment.songAudioUrl && segment.videoId) {
-        // 전곡이 이미 받아져 있으면 금방 온다. 잠깐 기다렸다
-        // 발사 시각 기준 위치로 시작하는 쪽이 싱크가 정확하다.
-        setPlayerLabel("싱크 맞추는 중…");
-        const prep = prepareSongAudio(segment.videoId, null, segment.altVideoIds, {
-          retry: true,
-        });
-        const audioUrl = prep
-          ? await Promise.race([
-              prep,
-              new Promise<null>((resolve) =>
-                window.setTimeout(() => resolve(null), 6000),
-              ),
-            ])
-          : null;
-        if (applySeq !== syncApplySeqRef.current || !followingRef.current) return;
-        if (audioUrl) readySegment = { ...segment, songAudioUrl: audioUrl };
-      }
-      const nowElapsed = host.phaseStartedAt
-        ? (serverNowMs() - host.phaseStartedAt) / 1000
-        : 0;
-      phaseRef.current = "song";
-      userPausedRef.current = false;
-      currentSegmentRef.current = readySegment;
-      // 곡 중간 합류는 재생 시작 지연(약 0.5초)만큼 위치를
-      // 앞당겨 시작한다. 발사 전 합류는 약속 시각에 맞춘다.
-      playSong(segmentToSong(readySegment), false, {
-        startAtSec:
-          nowElapsed >= 0
-            ? nowElapsed + SYNC_JOIN_COMPENSATION_SEC
-            : 0,
-        delaySec: Math.max(0, -nowElapsed),
-        fullWaitMs: 0,
-      });
-      scheduleSyncDriftRecheck(key);
-      return;
-    }
-
-    // waiting: 호스트가 다음 멘트/곡을 준비 중이다.
-    const currentKey = currentSegmentRef.current
-      ? syncSegmentKey(currentSegmentRef.current)
-      : null;
-    if (segment && key !== currentKey) {
-      mentRunRef.current += 1;
-      stopMentAudio();
-      stopPreview();
-      sendCommand("pauseVideo");
-      setEmbed(null);
-      loadedIdRef.current = null;
-      setPlaying(false);
-      currentSegmentRef.current = segment;
-      if (segment.songTitle) {
-        const song = segmentToSong(segment);
-        setCurrent(song);
-        currentSongRef.current = song;
-        prepareSongAudio(segment.videoId, segment.songAudioUrl, segment.altVideoIds, {
-          retry: true,
-        });
-      }
-      phaseRef.current = "waiting";
-      setPlayerLabel("다음 곡 준비 중…");
-    } else if (!segment) {
-      mentRunRef.current += 1;
-      stopMentAudio();
-      stopPreview();
-      sendCommand("pauseVideo");
-      setEmbed(null);
-      loadedIdRef.current = null;
-      setPlaying(false);
-      phaseRef.current = "waiting";
-      setPlayerLabel("방송 준비 중…");
-    }
-    // 같은 구간 waiting이면 지금 곡이 계속 흐르는 중이라 건드리지 않는다.
-  };
-
-  const pollSync = async () => {
-    // 싱크 감지가 꺼져 있으면 다른 기기 호스트를 감지하지 않는다.
-    // 이미 싱크 재생 중일 때만 호스트 전환을 따라가려고 폴링한다.
-    if (!syncDetectRef.current && !followingRef.current) {
-      if (syncHostRef.current) {
-        syncHostRef.current = null;
-        setSyncHost(null);
-      }
-      setSyncListenerCount((prev) => (prev === 0 ? prev : 0));
-      return;
-    }
-    lastSyncPollAtRef.current = Date.now();
-    const t0 = Date.now();
-    try {
-      const res = await api.syncPoll({
-        deviceId: instanceIdRef.current,
-        label: deviceLabelRef.current,
-        joined: followingRef.current,
-      });
-      updateServerOffset(t0, res.serverNow);
-      const host =
-        res.host && res.host.deviceId !== instanceIdRef.current
-          ? res.host
-          : null;
-      syncHostRef.current = host;
-      setSyncHost(host);
-      setSyncListenerCount(res.listenerCount);
-      if (res.host?.deviceId === instanceIdRef.current) {
-        isSyncHostRef.current = true;
-      }
-      if (followingRef.current) await applySyncHost(host);
-    } catch {
-      /* 다음 폴링에서 다시 확인한다 */
-    }
-  };
-  syncPollRef.current = pollSync;
-
-  // 싱크 버튼: 호스트 방송의 현재 위치부터 같이 듣는다.
-  const joinSync = async () => {
-    const host = syncHostRef.current;
-    if (!host || followingRef.current) return;
-    unlockAudio();
-    setSyncJoining(true);
-    intentSeqRef.current += 1;
-    fetchSeqRef.current += 1;
-    directPlayRef.current = null;
-    discardPrefetch();
-    cancelNextPrep();
-    // 이 기기에서 독립 재생 중이었으면 그 멘트·생성을 접는다.
-    // 남겨 두면 멘트가 끝나고 옛 구간 곡이 싱크 곡을 덮는다.
-    mentRunRef.current += 1;
-    stopMentAudio();
-    setBusy("");
-    followingRef.current = true;
-    setSyncFollowing(true);
-    broadcastingRef.current = true;
-    setBroadcasting(true);
-    liveRef.current.broadcasting = true;
-    appliedSyncRef.current = null;
-    pendingSyncRef.current = null;
-    setNotice(`${host.label}에서 방송 중이에요. 싱크 재생으로 합류했어요.`);
-    try {
-      await pollSync();
-      if (appliedSyncRef.current === null && followingRef.current) {
-        await applySyncHost(syncHostRef.current);
-      }
-    } finally {
-      setSyncJoining(false);
-    }
-    void invalidate();
-  };
-
-  // 존재 확인 폴링: 싱크 감지를 켠 기기에서만 다른 기기 방송을
-  // 확인해 싱크 버튼을 띄우고, 합류한 뒤에는 호스트 전환을
-  // 따라간다. 감지가 꺼져 있고 합류 중도 아니면 폴링 자체를
-  // 돌리지 않는다. 앱 재진입(화면 복귀·bfcache 복원·포커스)
-  // 때도 즉시 다시 확인해, 해제 상태가 남아 버튼이 영구히
-  // 숨지 않게 한다.
-  useEffect(() => {
-    if (!syncDetect && !syncFollowing) return;
-    void syncPollRef.current?.();
-    const t = window.setInterval(() => void syncPollRef.current?.(), 2000);
-    const onVisible = () => {
-      if (!document.hidden) void syncPollRef.current?.();
-    };
-    const onReenter = () => {
-      void syncPollRef.current?.();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("pageshow", onReenter);
-    window.addEventListener("focus", onReenter);
-    return () => {
-      window.clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("pageshow", onReenter);
-      window.removeEventListener("focus", onReenter);
-    };
-  }, [syncDetect, syncFollowing]);
-
-  // 호스트 하트비트 + 앱을 닫을 때 종료 예고(최선 노력).
-  useEffect(() => {
-    const t = window.setInterval(syncHeartbeat, 5000);
-    const onHidden = () => {
-      if (document.hidden) syncHeartbeat();
-    };
-    const onPageHide = () => {
-      if (broadcastingRef.current && !followingRef.current) {
-        announceSyncStop();
-      }
-    };
-    document.addEventListener("visibilitychange", onHidden);
-    window.addEventListener("pagehide", onPageHide);
-    return () => {
-      window.clearInterval(t);
-      document.removeEventListener("visibilitychange", onHidden);
-      window.removeEventListener("pagehide", onPageHide);
-    };
-  }, [announceSyncStop, syncHeartbeat]);
-
-  // 싱크 중에는 호스트 멘트 기록이 피드에도 올라오게 주기적으로 맞춘다.
-  useEffect(() => {
-    const t = window.setInterval(() => {
-      if (followingRef.current) void invalidate();
-    }, 15000);
-    return () => window.clearInterval(t);
-  }, [invalidate]);
 
   // 지금 실제로 소리가 나가는 중인지. 멘트 일시정지 중에는
   // 버튼이 재생(재개)으로 보여야 한다.
@@ -5094,7 +3969,7 @@ export function App() {
           onClick={stopBroadcast}
           className="flex-1 rounded-full bg-[var(--surface-alt)] px-2 py-2 text-[13px] font-bold whitespace-nowrap"
         >
-          {syncFollowing ? "🔗 싱크 해제" : "⏹ 방송 종료"}
+          ⏹ 방송 종료
         </button>
       )}
       {/* 재생/일시정지 토글: 글자는 누르면 일어나는 동작, 색깔은 현재
@@ -5159,13 +4034,7 @@ export function App() {
             <span
               className={`h-1.5 w-1.5 rounded-full bg-current ${broadcasting ? "onair-dot" : ""}`}
             />
-            {broadcasting
-              ? syncFollowing
-                ? "싱크 중"
-                : "ON AIR"
-              : syncHost
-                ? "다른 기기 방송 중"
-                : "대기 중"}
+            {broadcasting ? "ON AIR" : "대기 중"}
           </span>
         </p>
         {/* 방송 주제는 제목 바로 옆에 둔다. 아래 별도 줄을 없애
@@ -5214,86 +4083,14 @@ export function App() {
             : busy ||
               (nextPreparing
                 ? "다음 곡 준비 중… 현재 곡은 계속 재생돼요"
-                : syncFollowing
-                  ? `싱크 재생 중${syncHost ? ` · ${syncHost.label} 방송을 따라가는 중` : ""}`
-                  : broadcasting
-                    ? `방송 중${nextMentState ? ` · 다음 멘트 ${nextMentState}` : ""}`
-                    : syncHost
-                      ? "다른 기기에서 방송 중이에요. 싱크 재생을 누르면 같은 위치부터 같이 들어요"
-                      : "방송 시작을 누르면 멘트와 곡이 이어져요")}
+                : broadcasting
+                  ? `방송 중${nextMentState ? ` · 다음 멘트 ${nextMentState}` : ""}`
+                  : "방송 시작을 누르면 멘트와 곡이 이어져요")}
         </p>
       </div>
     </header>
     </>
   );
-
-  // 싱크 바: 설정에서 싱크 감지를 켠 기기에서, 다른 기기가
-  // 방송 중일 때만 상단에 작은 버튼으로 생긴다. 감지가 꺼져
-  // 있거나 다른 기기 호스트가 없으면 공간을 차지하지 않는다.
-  // 이 기기가 단독 재생 중(방송 켜짐)이면 호스트 쪽이므로
-  // 자기 방송에 대한 싱크 버튼은 절대 띄우지 않는다. 다른
-  // 기기가 먼저 호스트라 이 기기 예고가 거절된 채 단독 재생
-  // 중이어도 마찬가지다. 싱크에서 빠져나와 이 기기 방송으로
-  // 진행 중일 때도 버튼은 숨고, 방송을 종료하면 감지 설정에
-  // 따라 버튼이 다시 생겨 재합류할 수 있다.
-  const syncPhaseDesc = syncHost
-    ? syncHost.status === "paused"
-      ? "일시정지 중"
-      : syncHost.phase === "ment"
-        ? "DJ 멘트 중"
-        : syncHost.phase === "song" && syncHost.segment?.songTitle
-          ? `${syncHost.segment.songTitle} - ${syncHost.segment.songArtist}`
-          : "다음 곡 준비 중"
-    : "";
-  const syncElapsedSec =
-    syncHost?.phaseStartedAt && syncHost.status === "live"
-      ? Math.max(0, (serverNowMs() - syncHost.phaseStartedAt) / 1000)
-      : null;
-  const syncBarEl = syncFollowing ? (
-    <div className="w-full shrink-0 px-4 pb-1.5">
-      <div className="flex items-center gap-2 rounded-full bg-[var(--accent-soft)] px-3 py-1.5">
-        <span className="min-w-0 flex-1 truncate text-[13px] font-bold">
-          🔗 싱크 재생 중
-          {syncHost ? ` · ${syncHost.label}와 함께 듣는 중` : ""}
-        </span>
-        <button
-          type="button"
-          aria-label="싱크 해제"
-          onClick={stopBroadcast}
-          className="shrink-0 rounded-full bg-[var(--surface)] px-3 py-1 text-xs font-bold"
-        >
-          싱크 해제
-        </button>
-      </div>
-    </div>
-  ) : syncDetect && syncHost && !broadcasting ? (
-    <div className="flex w-full shrink-0 justify-end px-4 pb-1.5">
-      <button
-        type="button"
-        aria-label={`싱크 재생으로 합류하기. ${syncHost.label}에서 방송 중, ${syncPhaseDesc}`}
-        disabled={syncJoining}
-        onClick={() => void joinSync()}
-        className="flex min-h-0 max-w-full items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-left text-[12px] disabled:opacity-60"
-      >
-        <span className="shrink-0 font-bold">
-          🔗 {syncJoining ? "싱크 맞추는 중…" : "싱크 재생"}
-        </span>
-        <span className="min-w-0 truncate text-[11px] text-[var(--dim)]">
-          {syncHost.label} 방송 중 · {syncPhaseDesc}
-          {syncElapsedSec !== null && syncHost.phase === "song"
-            ? ` · ${fmt(syncElapsedSec)}`
-            : ""}
-          {syncListenerCount > 0 ? ` · 함께 ${syncListenerCount}대` : ""}
-        </span>
-      </button>
-    </div>
-  ) : broadcasting && syncListenerCount > 0 ? (
-    <div className="w-full shrink-0 px-4 pb-1.5">
-      <p className="truncate rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[12px] font-bold">
-        🔗 함께 듣는 기기 {syncListenerCount}대 · 싱크 재생 중
-      </p>
-    </div>
-  ) : null;
 
   // 맨 위 조작 버튼: 방송 시작 · 재생 · 다음곡
   const controlsEl = (
@@ -6042,32 +4839,6 @@ export function App() {
             휴대폰에서는 두 구성 모두 한 단으로 보여요. 넓은 화면에서 차이가 나요.
           </p>
 
-          <p className="mt-5 text-[13px] font-bold">🔗 싱크 감지</p>
-          <button
-            type="button"
-            aria-label="싱크 감지"
-            aria-pressed={syncDetect}
-            onClick={() => selectSyncDetect(!syncDetect)}
-            className={`mt-2 flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left ${
-              syncDetect
-                ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                : "bg-[var(--surface-alt)] text-[var(--dim)]"
-            }`}
-          >
-            <span className="min-w-0 flex-1">
-              <span className="block text-[13px] font-bold">
-                다른 기기 방송 감지
-              </span>
-              <span className="mt-0.5 block text-[11px] leading-snug font-normal opacity-85">
-                켜면 다른 기기에서 방송 중일 때 상단에 작은 싱크 재생
-                버튼이 생겨요. 이 기기에서만 적용돼요.
-              </span>
-            </span>
-            <span className="shrink-0 rounded-full bg-[var(--surface)] px-2.5 py-1 text-[11px] font-bold text-[var(--text)]">
-              {syncDetect ? "켜짐" : "꺼짐"}
-            </span>
-          </button>
-
           <p className="mt-5 text-[13px] font-bold">🎯 방송 주제</p>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
             {topic
@@ -6445,7 +5216,6 @@ export function App() {
           {/* w-full을 명시하지 않으면 휴대폰에서 이 영역이 내용
               너비만큼만 잡혀 플레이 창이 오른쪽까지 차지 않는다. */}
           <aside className="flex min-h-0 w-full shrink-0 flex-col self-stretch lg:min-h-0">
-            {syncBarEl}
             {controlsEl}
             {playerEl}
             {studioPanelEl}

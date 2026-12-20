@@ -1,7 +1,7 @@
 {
   "name": "새벽 DJ 라디오",
-  "packageVersion": "v42",
-  "blueprintVersion": "v41",
+  "packageVersion": "v43",
+  "blueprintVersion": "v43",
   "date": "2026-12-20",
   "officialBlueprint": "https://forsys02.github.io/saebyeog-dj-radio-blueprint/",
   "repository": "https://github.com/forsys02/saebyeog-dj-radio-blueprint",
@@ -14,7 +14,6 @@
     "layout": "studio",
     "mentVolumePercent": 125,
     "songVolumePercent": 65,
-    "syncDetection": false,
     "autoplay": true,
     "continuousPlay": true
   },
@@ -23,7 +22,7 @@
     {
       "path": "bun.lock",
       "bytes": 19190,
-      "sha256": "5a4b6c14bde536fb8d7acf7c8efc1065f9849138569b0af570575f1605d63570"
+      "sha256": "399b1dbeb0b860169b8e339537aae05803591d6b50816a72cf000f1055fb70c7"
     },
     {
       "path": "bunfig.toml",
@@ -42,8 +41,8 @@
     },
     {
       "path": "client/src/App.tsx",
-      "bytes": 265005,
-      "sha256": "902652351c5bb1d79b1556c3e772d12f9f6bc73473ff3869740ddf79d92b2ae6"
+      "bytes": 214400,
+      "sha256": "0ba93ab08f2cda98bf1a8b05be89394b5fc57f23c8ed18c4079d8560d6d18608"
     },
     {
       "path": "client/src/api.ts",
@@ -151,9 +150,14 @@
       "sha256": "14c841a6cb6559f0e7d0e0b3770b8e16aa0cb3179b505492849bf724c6eca00c"
     },
     {
+      "path": "drizzle/0017_drop_sync_broadcast_tables.sql",
+      "bytes": 103,
+      "sha256": "d04417589273b9d164723085604a129681d79994ade0ed70d6c4d325611be084"
+    },
+    {
       "path": "drizzle/meta/_journal.json",
-      "bytes": 2385,
-      "sha256": "250522da4d28222773edf7476cd35d0eef5f8828ae0989a2bf3420787005955d"
+      "bytes": 2540,
+      "sha256": "1ad868f4fc765dbe6d377b087a66677eb93957f0285413af9436e33f8cbb5730"
     },
     {
       "path": "icon.webp",
@@ -172,8 +176,8 @@
     },
     {
       "path": "server/src/actions.ts",
-      "bytes": 192066,
-      "sha256": "61e68cb5beb4d9935d5614a32f2b17943a7411f58862781f78843b88b638a2ec"
+      "bytes": 178380,
+      "sha256": "0d9c62089326244c2621e2177390b976c669415c51375449ed81acdcb83cfa6f"
     },
     {
       "path": "server/src/privileged.ts",
@@ -182,8 +186,8 @@
     },
     {
       "path": "server/src/schema.ts",
-      "bytes": 8004,
-      "sha256": "c2193490610f684be0ff034925d82fefb2cd43ab8bc26f32ed87a1075cbe70f7"
+      "bytes": 5261,
+      "sha256": "688c07960e63f7a375fea2b4918f5d1717e33e77a79c7014bfed6d76b2b98769"
     },
     {
       "path": "server/tsconfig.json",

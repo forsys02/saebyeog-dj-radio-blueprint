@@ -18,7 +18,7 @@ export const messages = sqliteTable("messages", {
   segmentType: text("segment_type"),
   corner: text("corner"),
   genre: text("genre"),
-  // 두 기기가 같은 구간을 동시에 공개해도 멘트가 한 번만 기록되게 하는 키.
+  // 같은 구간을 재시도로 다시 공개해도 멘트가 한 번만 기록되게 하는 키.
   segmentKey: text("segment_key").unique(),
   // 채팅 재시도/동시 전송이 같은 사용자 메시지를 두 번 만들지 않게 하는 키.
   clientRequestId: text("client_request_id").unique(),
@@ -100,60 +100,6 @@ export const tasteNotes = sqliteTable("taste_notes", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
-
-// 멀티기기 싱크용 방송 예고 한 행. 먼저 듣고 있는 기기(호스트)가
-// 현재 멘트/곡과 발사 시각(서버 epoch ms), 준비된 다음 멘트와 그
-// 예고 발사 시각을 기록하고 하트비트로 갱신한다. 다른 기기는 이
-// 기록이 있으면 상단 싱크 버튼을 띄우고, 누르면 같은 위치부터
-// 따라 재생한다. 호스트가 아닌 기기의 독립 재생은 막지 않는다.
-// playback_revision은 호스트 예고 순서(늦게 도착한 옛 예고 무시)다.
-export const broadcastState = sqliteTable("broadcast_state", {
-  id: integer("id").primaryKey(),
-  version: integer("version").notNull().default(0),
-  playbackRevision: integer("playback_revision").notNull().default(0),
-  epoch: integer("epoch").notNull().default(0),
-  status: text("status", { enum: ["idle", "live", "paused"] })
-    .notNull()
-    .default("idle"),
-  phase: text("phase", { enum: ["idle", "ment", "song", "waiting"] })
-    .notNull()
-    .default("idle"),
-  leaderId: text("leader_id"),
-  leaderLabel: text("leader_label"),
-  leaderSeenAt: integer("leader_seen_at"),
-  currentMessageId: integer("current_message_id"),
-  currentSegmentJson: text("current_segment_json"),
-  phaseStartedAt: integer("phase_started_at"),
-  pausedPositionMs: integer("paused_position_ms"),
-  durationMs: integer("duration_ms"),
-  resumeSegmentJson: text("resume_segment_json"),
-  resumeMessageId: integer("resume_message_id"),
-  resumePositionMs: integer("resume_position_ms"),
-  resumeStatus: text("resume_status"),
-  pendingSegmentJson: text("pending_segment_json"),
-  // 준비된 다음 멘트의 예고 발사 시각(서버 epoch ms). 싱크 기기는
-  // 이 시각에 맞춰 멘트를 시작하거나, 늦으면 그 위치로 점프한다.
-  pendingStartsAt: integer("pending_starts_at"),
-  pendingBaseMessageId: integer("pending_base_message_id"),
-  pendingEpoch: integer("pending_epoch"),
-  pendingCreatedAt: integer("pending_created_at"),
-  generationToken: text("generation_token"),
-  generationKind: text("generation_kind"),
-  generationOwner: text("generation_owner"),
-  generationStartedAt: integer("generation_started_at"),
-  generationSeenAt: integer("generation_seen_at"),
-  updatedAt: integer("updated_at").notNull().default(0),
-});
-
-// 지금 페이지를 열어 둔 기기들. 진행 기기가 나가면 다른 수신
-// 기기가 이어받고, 아무도 없으면 방송을 접는 판단에 쓴다.
-export const broadcastClients = sqliteTable("broadcast_clients", {
-  instanceId: text("instance_id").primaryKey(),
-  label: text("label").notNull(),
-  joined: integer("joined").notNull().default(0),
-  lastSeenAt: integer("last_seen_at").notNull(),
-  joinedAt: integer("joined_at"),
 });
 
 // 동시 채팅의 DJ 답장 순서. 먼저 보낸 채팅의 답장이 먼저 방송에

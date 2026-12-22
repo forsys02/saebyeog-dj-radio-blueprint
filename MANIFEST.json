@@ -1,7 +1,7 @@
 {
   "name": "새벽 DJ 라디오",
-  "packageVersion": "v63",
-  "blueprintVersion": "v63",
+  "packageVersion": "v64",
+  "blueprintVersion": "v64",
   "date": "2026-12-22",
   "officialBlueprint": "https://forsys02.github.io/saebyeog-dj-radio-blueprint/",
   "repository": "https://github.com/forsys02/saebyeog-dj-radio-blueprint",
@@ -41,8 +41,8 @@
     },
     {
       "path": "client/src/App.tsx",
-      "bytes": 283300,
-      "sha256": "f5365f11a539759b5effebdadcb7f79bda6386a81e763181f2e93fbfa511758e"
+      "bytes": 286530,
+      "sha256": "1c4d9998d045f07718bc27af7b9c8036ef74b519f6964d093d941ae318ac75c3"
     },
     {
       "path": "client/src/api.ts",

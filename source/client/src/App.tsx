@@ -351,6 +351,12 @@ export function App() {
   // 목소리·방송 종류(장르)는 상단 버튼 하나로 합치고 팝업에서 고른다.
   // 모바일에서 칩 두 줄이 멘트 공간을 잡아먹던 문제 해결.
   const [showSettings, setShowSettings] = useState(false);
+  // 설정 맨 아래 제작자 초대코드 복사 상태. 터치 한 번으로 복사되고
+  // 잠시 뒤 원래 안내로 돌아간다.
+  const [inviteCopyState, setInviteCopyState] = useState<
+    "idle" | "copied" | "failed"
+  >("idle");
+  const inviteCopyTimerRef = useRef<number | null>(null);
   // 가사: 평소에는 보이지 않고, 곡 행 저장 버튼 왼쪽 가사 버튼을
   // 눌렀을 때만 멘트 피드 자리에 눈으로만 표시한다. DJ 멘트 음성으로
   // 읽지 않으며, 재생 동작은 건드리지 않는다. 새로고침하면
@@ -429,6 +435,37 @@ export function App() {
   };
   const openSettings = () => openOverlay("settings");
   const closeSettings = () => closeOverlay("settings");
+  // 제작자 초대코드 복사. 인앱 WebView에서 Clipboard API가 막힐 수
+  // 있어 임시 textarea + execCommand 폴백까지 둔다.
+  const copyInviteCode = async () => {
+    const code = "YOUR-CODE";
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(code);
+      copied = true;
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      }
+      ta.remove();
+    }
+    setInviteCopyState(copied ? "copied" : "failed");
+    if (inviteCopyTimerRef.current !== null) {
+      window.clearTimeout(inviteCopyTimerRef.current);
+    }
+    inviteCopyTimerRef.current = window.setTimeout(() => {
+      setInviteCopyState("idle");
+      inviteCopyTimerRef.current = null;
+    }, 2500);
+  };
   const openLyrics = () => openOverlay("lyrics");
   const closeLyrics = () => closeOverlay("lyrics");
   useEffect(() => {
@@ -6682,6 +6719,46 @@ export function App() {
               방송 기록 지우기
             </button>
           )}
+
+          {/* 설정 최하단: 제작자 초대코드. 코드 카드를 터치하면
+              코드만 복사된다. */}
+          <div className="mt-6 rounded-3xl bg-[var(--accent-soft)] px-4 py-4">
+            <p className="text-[13px] font-bold">💌 잘 쓰고 계신가요?</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
+              제작자 초대코드를 등록해 주시면 제작에 큰 힘이 돼요. 가입 후
+              48시간 안에 Muse 설정에서 입력하면 우리 모두 Muse 토큰
+              10억 개를 받아요.
+            </p>
+            <button
+              type="button"
+              aria-label="초대코드 YOUR-CODE 복사하기"
+              onClick={() => void copyInviteCode()}
+              className="mt-3 w-full rounded-2xl bg-[var(--surface)] px-3 py-3"
+            >
+              <span className="block text-lg font-bold tracking-[0.35em]">
+                YOUR-CODE
+              </span>
+              <span
+                aria-live="polite"
+                className="mt-0.5 block text-[11px] font-medium text-[var(--dim)]"
+              >
+                {inviteCopyState === "copied"
+                  ? "✓ 복사됐어요. Muse 설정에 붙여넣어 주세요"
+                  : inviteCopyState === "failed"
+                    ? "복사가 막혔어요. 코드를 길게 눌러 복사해 주세요"
+                    : "터치하면 초대코드가 복사돼요"}
+              </span>
+            </button>
+            <a
+              href="https://muse.ai/join"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Muse 가입하기"
+              className="btn-depth mt-2 flex w-full items-center justify-center rounded-full bg-[var(--surface)] px-3 py-2 text-[12px] font-bold"
+            >
+              아직 Muse가 없다면 가입하기 ↗
+            </a>
+          </div>
           <div className="h-3" />
         </div>
       </div>

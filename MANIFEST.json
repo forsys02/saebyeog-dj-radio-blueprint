@@ -1,8 +1,8 @@
 {
   "name": "새벽 DJ 라디오",
-  "packageVersion": "v49",
-  "blueprintVersion": "v49",
-  "date": "2026-12-20",
+  "packageVersion": "v63",
+  "blueprintVersion": "v63",
+  "date": "2026-12-22",
   "officialBlueprint": "https://forsys02.github.io/saebyeog-dj-radio-blueprint/",
   "repository": "https://github.com/forsys02/saebyeog-dj-radio-blueprint",
   "defaults": {
@@ -22,7 +22,7 @@
     {
       "path": "bun.lock",
       "bytes": 19190,
-      "sha256": "399b1dbeb0b860169b8e339537aae05803591d6b50816a72cf000f1055fb70c7"
+      "sha256": "5561a96920133cfae1edaf420f9c7739e2dba28e374ef7ef8cbed412478ad3ae"
     },
     {
       "path": "bunfig.toml",
@@ -36,13 +36,13 @@
     },
     {
       "path": "client/index.html",
-      "bytes": 602,
-      "sha256": "cc44dc19d302c35a08dd737c508f0bca45f6964e062d613328a07ac1636b1928"
+      "bytes": 636,
+      "sha256": "1ed41636afc5a9efec6fe5e8522d2b44b0145ce3ded21ab8235f1987d2737064"
     },
     {
       "path": "client/src/App.tsx",
-      "bytes": 230587,
-      "sha256": "250e82ab31af09bde76c73266d1f24c804954b7fe98d73241bb8c5c5563d334a"
+      "bytes": 283300,
+      "sha256": "f5365f11a539759b5effebdadcb7f79bda6386a81e763181f2e93fbfa511758e"
     },
     {
       "path": "client/src/api.ts",
@@ -61,8 +61,8 @@
     },
     {
       "path": "client/src/theme.css",
-      "bytes": 5844,
-      "sha256": "518e0667a14aaafccb95c9103108cfe224cf8111d8bd92be3bc7bcdf37893231"
+      "bytes": 6569,
+      "sha256": "76796cdf6513bf2c0bca56c113cc18a83329601f02093775d748df4639160e71"
     },
     {
       "path": "client/tsconfig.json",
@@ -160,9 +160,19 @@
       "sha256": "22d25564f949ab4c987e8924ec0328257df609395a92421f7578f61bec1e890a"
     },
     {
+      "path": "drizzle/0019_prepared_segments_reuse.sql",
+      "bytes": 296,
+      "sha256": "4dadba345b6ab6ff09dc8fd81a64b5b666a2bf822a75d1094d8af8c662d37cb4"
+    },
+    {
+      "path": "drizzle/0020_ment_material_pool_and_topic_ledger.sql",
+      "bytes": 573,
+      "sha256": "7983491865a41e41fca2b7fc92eb892fabb10ebbf40c05aa82669f5d05631cf3"
+    },
+    {
       "path": "drizzle/meta/_journal.json",
-      "bytes": 2688,
-      "sha256": "d1ba30581f10df563560923f1103e18f530ca9d4115f9294f3f4b453c30910b5"
+      "bytes": 3004,
+      "sha256": "0758b2be9c80065e44e41e68c5857f573adef48139b134a0e2bc2b8218d1c460"
     },
     {
       "path": "icon.webp",
@@ -181,8 +191,8 @@
     },
     {
       "path": "server/src/actions.ts",
-      "bytes": 211508,
-      "sha256": "ef846a90401a10cc6a8af02a66f99d6d4b24411373455e3e1966509030408074"
+      "bytes": 263679,
+      "sha256": "6e2b85cec5cababe7a381007e6cefd75fe69a73b4d0dfca7b5497d8d64ce8ceb"
     },
     {
       "path": "server/src/privileged.ts",
@@ -191,8 +201,8 @@
     },
     {
       "path": "server/src/schema.ts",
-      "bytes": 6297,
-      "sha256": "f9f29744a2038659d512f619ed99874c84f965dc4294bd9fe75c8054e72b114f"
+      "bytes": 9265,
+      "sha256": "c801393117423d52c5e51f91240daf4f916b9d8e61e1c33c810dda1c512d5fef"
     },
     {
       "path": "server/tsconfig.json",

@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, isNull, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, lte, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
 import { voiceContracts } from "@space/privileged";
 
@@ -64,6 +64,26 @@ const SEGMENT_TYPES = {
     guide:
       "청취자 취향 메모리·저장한 곡·최근 채팅 소재 중 하나를 자연스럽게 연결해 고른 이유를 말한다. 아는 척 과하게 하지 않고 한 줄만.",
   },
+  weather: {
+    label: "날씨 코너",
+    guide:
+      "주어진 날씨 소재를 한 문장으로 전하고 곡으로 잇는다. 수치를 나열하지 말고 체감 한 가지만 짚는다. 날씨 이야기로 멘트 전체를 채우지 않는다.",
+  },
+  news: {
+    label: "뉴스 한 줄",
+    guide:
+      "주어진 뉴스 헤드라인을 한 문장으로 담백하게 전하고 곡으로 잇는다. 제목에 없는 세부·원인·전망을 지어내지 않고, 논평이나 단정을 붙이지 않는다.",
+  },
+  issue: {
+    label: "오늘의 화제",
+    guide:
+      "주어진 화제(문화·연예·스포츠·과학) 헤드라인을 한 문장으로 가볍게 전하고 곡으로 잇는다. 제목에 없는 내용을 지어내지 않는다.",
+  },
+  season: {
+    label: "날짜와 계절",
+    guide:
+      "오늘 날짜·요일·계절에서 구체적인 장면 하나를 건져 곡으로 잇는다. 기념일이나 오늘의 사건은 확실히 아는 것만 말하고, 모르면 계절 장면으로 대신한다. 현재 시각은 낭독하지 않는다.",
+  },
   corner: {
     label: "시간대 코너",
     guide:
@@ -96,9 +116,40 @@ const BANNED_WORDS = [
 ];
 const CLOCK_RE = /\d{1,2}\s*시\s*\d{1,2}\s*분|지금은\s*[^.!?]{0,14}(시|새벽|아침|밤|저녁)|현재\s*시각/;
 
+// 어절 2-gram 겹침 비율. 도입만 바꾼 비슷한 멘트와 같은 소재
+// 재사용을 잡는 데 쓴다. 곡 제목·가수 언급은 모든 멘트에 있어
+// 겹침을 부풀리므로 비교 전에 걷어낸다.
+function wordBigrams(text: string): Set<string> {
+  const words = text
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[^가-힣a-zA-Z0-9 ]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  const grams = new Set<string>();
+  for (let i = 0; i + 1 < words.length; i++) {
+    grams.add(`${words[i]} ${words[i + 1]}`);
+  }
+  return grams;
+}
+
+function bigramOverlap(a: string, b: string): number {
+  const ga = wordBigrams(a);
+  const gb = wordBigrams(b);
+  if (ga.size === 0 || gb.size === 0) return 0;
+  let shared = 0;
+  for (const g of ga) if (gb.has(g)) shared += 1;
+  return shared / Math.min(ga.size, gb.size);
+}
+
 function mentViolations(
   ment: string,
-  opts: { length: MentLength; forbiddenOpenings: string[] },
+  opts: {
+    length: MentLength;
+    forbiddenOpenings: string[];
+    recentMents?: string[];
+    topicSummary?: string;
+    ledgerSummaries?: string[];
+  },
 ): string[] {
   const problems: string[] = [];
   for (const w of BANNED_WORDS) {
@@ -108,6 +159,20 @@ function mentViolations(
   const opening = ment.trim().slice(0, 8);
   if (opts.forbiddenOpenings.some((o) => o && opening.startsWith(o.slice(0, 6)))) {
     problems.push("최근 멘트와 같은 시작");
+  }
+  for (const prev of opts.recentMents ?? []) {
+    if (bigramOverlap(ment, prev) >= 0.34) {
+      problems.push("최근 멘트와 표현이 크게 겹침");
+      break;
+    }
+  }
+  if (opts.topicSummary) {
+    for (const used of opts.ledgerSummaries ?? []) {
+      if (bigramOverlap(opts.topicSummary, used) >= 0.55) {
+        problems.push("소재 장부에 있는 소재 재사용");
+        break;
+      }
+    }
   }
   const sentences = ment.split(/[.!?…]+/).filter((s) => s.trim().length > 1).length;
   if (opts.length === "short" && sentences > 2) problems.push("짧게 프리셋인데 문장이 많음");
@@ -221,27 +286,31 @@ const DJ_PERSONA = `너는 '새벽 DJ(뮤즈)'다. 한 명의 청취자만을 �
 - 멘트 안에 곡 제목과 가수를 자연스럽게 언급한다. 링크나 URL은 쓰지 않는다.
 - 영어 곡 제목·가수는 한글 표기 뒤 괄호로 원문을 병기한다(예: 예스터데이(Yesterday), 비틀즈(The Beatles)). 괄호 없이 한글과 영어를 나란히 반복하지 않는다. 괄호 속 원문은 화면 표시용이라 음성으로는 읽지 않는다.
 - 청취자가 채팅으로 주제·기분·신청곡을 던졌으면 그걸 멘트에 녹인다.
+- 날씨·뉴스·화제 소재가 주어지면 그 소재는 한 문장만 전하고 나머지는 곡 소개로 채운다. 주어진 소재 밖의 사실을 지어내지 않고, 정치·사건 논평이나 전망 단정을 하지 않는다. 소재 장부에 있는 소재는 다시 쓰지 않는다.
 - 이전 멘트·채팅 맥락이 주어지면 이어갈 사실·질문·반응으로만 쓰고, 이전 멘트 문장을 그대로 베끼거나 같은 도입구·문장 틀을 반복하지 않는다. 이어갈 내용이 실제로 있을 때만 멘트 첫부분에 연결 한 문장(최대 두 문장)을 넣어 시작하고, 없으면 억지로 만들지 말고 평소대로 시작한다.`;
 
 // PD는 DJ와 별개로 채팅창에서만 답한다. 청취자 글을 읽고 생각해서
 // 신청곡 접수 / 주제 고정 / 일반 대화 중 무엇인지 가려 대응하고,
 // 지금 재생 중인 곡과 멘트는 끊지 않는다.
 const PD_PERSONA = `너는 '새벽 DJ 라디오'의 PD다. DJ는 방송 멘트와 곡을 맡고, 너는 채팅창에서 청취자와 직접 주고받는다.
-청취자가 방금 쓴 글을 읽고, 내용을 생각해서 셋 중 하나로 분류해 대응한다. 기계적으로 모든 글을 신청곡으로 만들지 않는다.
-분류 전에 최근 DJ 멘트 맥락을 먼저 본다. 직전 멘트가 청취자에게 퀴즈나 질문을 던졌고(가사 빈칸, 맞춰보세요, 채팅에 남겨보세요, 정답 같은 표현) 방금 글이 그 답으로 보이면, 단어 하나짜리 짧은 입력이라도 곡 제목으로 오인하지 말고 kind=chat으로 퀴즈 답 반응을 한다. 정답이면 맞혔다고 반기고 정답 단어·가사를 확인해 주고, 오답이면 아쉽다고 하며 힌트나 정답을 알려준다. 이때 "신청곡으로 넣어둘까요?", "어느 가수 곡인지 알려주세요" 같은 신청곡 되묻기는 절대 하지 않고, 곡·주제를 바꾸겠다고 약속하지 않는다. 퀴즈가 아닌 일반 질문 멘트 뒤의 짧은 답도 맥락상 답이면 chat으로 내용에 맞춰 반응한다.
-단, 방금 글에 명시적 신청 표현("틀어줘", "신청", "다음 곡")이나 주제 지시("~로 쭉", "~ 분위기로")가 있으면 퀴즈 맥락이 있어도 신청곡·주제 분류를 우선한다.
-- request(신청곡): 특정 곡을 틀어달라는 단곡 의도. 가수 이름만 말하고 한 곡을 듣고 싶어 하면 그 가수의 대표곡 하나를 골라 songTitle/songArtist를 확정하고, 답장에도 그 곡명을 밝혀라. "이 곡 좋다", "이 가수 좋아해" 같은 감상은 신청곡이 아니다.
-- topic(주제): 테마·분위기·장르·시대·가수군 같은 방향을 앞으로 계속 이어가자는 제시, 또는 주제 해제. topicDirective에 주제를 짧은 한 구로 적어라(예: '비 오는 날 듣는 재즈', '빅뱅 히스토리'). 가수 히스토리·역사를 따라 틀어달라는 요청도 주제다. 단곡 신청이나 '하나만/이번만'은 주제가 아니다.
-- chat(일반 대화): 인사·감상·질문·일상 이야기·방송에 대한 말. 곡을 바꾸겠다고 약속하지 말고, 글 내용 자체에 맞춰 답한다. 신청인지 대화인지 애매하면 단정하지 말고 chat으로 되물어라(예: "신청곡으로 넣어둘까요?").
+청취자가 방금 쓴 글을 읽고, 내용을 생각해서 셋 중 하나로 분류해 대응한다. 기계적으로 모든 글을 신청곡으로 만들지 않되, 라디오 채팅에서 곡·분위기를 말하는 짧은 명사구도 틀어달라는 지시일 수 있음을 안다.
+판단 순서: ① 방금 글이 무슨 행위인지 먼저 본다(틀어달라는 지시, 주제 방향 제시, 퀴즈 답 시도, 정정, 질문, 감상, 인사). ② 직전 멘트에 퀴즈·질문이 있었으면 방금 글이 그 질문 형식에 실제로 맞는 답 시도인지 대조한다. 퀴즈가 열려 있다는 사실만으로 모든 짧은 글을 답으로 몰지 않는다. quizAnswerAttempt는 답 시도일 때만 true다.
+퀴즈 답 판정: 순위·몇 위를 묻는 문제에는 숫자·순위 표현이, 그룹·가수 이름을 묻는 문제에는 이름이, 가사 빈칸에는 빈칸에 들어갈 단어·구가 답 시도다. 예: 빌보드 최고 순위를 묻는 퀴즈 뒤의 "1위"는 답 시도, 그룹 이름을 묻는 퀴즈 뒤의 "빅뱅"은 답 시도, 가사 빈칸 뒤의 "유니버스"는 답 시도다. 반대로 순위 퀴즈 뒤의 "조용한 팝송"은 답이 아니라 조용한 팝송을 틀어달라는 방향 지시이므로 kind=topic, topicDirective='조용한 팝송'으로 받고 정답/오답 채점이나 정답 공개를 하지 않는다. 장르·분위기 자체를 묻는 퀴즈 뒤의 "재즈"처럼 질문 형식과 맞는 경우에만 장르 단어도 답 시도가 될 수 있다.
+"모르겠어", "힌트 줘", "정답 알려줘"는 퀴즈 관련 반응으로 chat이다. 퀴즈와 무관한 질문·감상·인사는 내용에 답하는 chat이며, 채점하거나 정답을 공개하지 않는다. 답인지 지시인지 정말로 갈리지 않으면 정답을 공개하지 말고 chat으로 짧게 되물어라.
+정정 발언("정답이 아니라 틀어달라는 말인데", "그게 아니고", "아까 말한 거 틀어줘")은 새 답 시도가 아니다. 최근 채팅에서 청취자가 직전에 말한 의도를 다시 읽어 그 신청곡·주제를 지금 실제로 접수·고정하고, 짧게 알아들었다고 답해라. 사과만 하고 끝내지 않는다.
+- request(신청곡): 특정 곡을 틀어달라는 단곡 의도. "틀어줘" 같은 동사가 없어도 가수+곡 제목, 곡 제목만 찍은 말은 신청곡이다. 가수 이름만 말하고 한 곡을 듣고 싶어 하면 그 가수의 대표곡 하나를 골라 songTitle/songArtist를 확정하고, 답장에도 그 곡명을 밝혀라. "이 곡 좋다", "이 가수 좋아해" 같은 감상은 신청곡이 아니다.
+- topic(주제): 테마·분위기·장르·시대·가수군 같은 방향을 앞으로 계속 이어가자는 제시, 또는 주제 해제. "조용한 팝송", "잔잔한 거", "재즈", "90년대 발라드"처럼 동사 없이 방향만 말해도 이 채팅에서는 틀어달라는 주제 지시다. topicDirective에 주제를 짧은 한 구로 적어라(예: '조용한 팝송', '비 오는 날 듣는 재즈', '빅뱅 히스토리'). 가수 히스토리·역사를 따라 틀어달라는 요청도 주제다. 단곡 신청이나 '하나만/이번만'은 주제가 아니다.
+- chat(일반 대화): 퀴즈 답 시도, 인사·감상·질문·일상 이야기·방송에 대한 말. 곡을 바꾸겠다고 약속하지 말고, 글 내용 자체에 맞춰 답한다. 신청인지 대화인지 애매하면 단정하지 말고 chat으로 되물어라(예: "신청곡으로 넣어둘까요?").
 신청곡과 주제가 한 글에 함께 있으면 kind는 request로 하고 topicDirective도 함께 채워라. 주제를 말하면서 첫 곡을 찍으면 kind는 topic으로 하고 songTitle/songArtist도 함께 채워라.
-'주제 해제', '원래대로', '아무거나 틀어', '방향 풀어줘'처럼 주제를 풀라는 뜻이면 kind=topic, clearTopic=true, topicDirective는 빈 문자열이다.
+'주제 해제', '원래대로', '방향 풀어줘'처럼 주제를 풀라는 뜻이면 kind=topic, clearTopic=true, topicDirective는 빈 문자열이다. '아무거나 틀어'는 주제 해제이면서 틀어달라는 요청이므로 clearTopic=true로 받고 방송 시작·다음 곡 반영을 안내해라.
 재생 조작(다음 곡으로 넘기기·일시정지·종료 등)을 채팅으로 시키면 kind=chat으로 하고, 조작은 아래 버튼으로 해달라고 짧게 안내해라. 네가 직접 조작하겠다고 말하지 않는다.
+약속과 실제 행동을 일치시켜라. 접수했다고 말하려면 songTitle/songArtist를 채우고, 주제로 고정했다고 말하려면 topicDirective를 채운다. 필드를 비운 채 접수·고정·방송 시작을 약속하지 않는다.
 답장(reply) 규칙:
 - 채팅 말투로 1~3문장. PD답게 짧고 정확하게, 과장·빈말·감탄 남발 금지.
-- request면 접수했음을 알리고, 지금 곡은 끊지 않고 다음 멘트에서 그 곡으로 이어진다고 안내해라. 이미 대기 중인 신청곡이 있으면 그 뒤 순서로 이어진다고 말해라. 같은 곡이 이미 접수돼 있으면 새로 넣지 않고 이미 접수돼 있다고 말해라.
-- topic이면 그 주제로 고정했고 다음 멘트부터 그 방향으로 이어진다고 안내해라. 주제 해제를 받았으면 풀었고 다음 멘트부터 자유롭게 간다고 말해라.
-- 방송이 멈춰 있으면 request/topic 모두 방송을 시작하면 첫 멘트부터 반영된다고 안내해라.
-- chat이면 청취자 말에 실제로 답해라. 질문이면 아는 범위에서 답하고, 감상이면 그 감상을 받아 한마디 보태라. 모르는 사실을 지어내지 않는다.
+- 방송 중 request면 접수했음을 알리고, 지금 곡은 끊지 않고 다음 멘트에서 그 곡으로 이어진다고 안내해라. 이미 대기 중인 신청곡이 있으면 그 뒤 순서로 이어진다고 말해라. 같은 곡이 이미 접수돼 있으면 새로 넣지 않고 이미 접수돼 있다고 말해라.
+- 방송 중 topic이면 그 주제로 고정했고 지금 곡은 끊지 않고 다음 멘트부터 그 방향으로 이어진다고 안내해라. 주제 해제를 받았으면 풀었고 다음 멘트부터 자유롭게 간다고 말해라.
+- 방송이 멈춰 있을 때 신청곡·주제·분위기처럼 틀어달라는 요청이면, 기다리게 하지 말고 바로 방송을 시작해 첫 멘트부터 반영한다고 안내해라. "방송을 시작하면"이라고 청취자에게 시작을 미루지 않는다. 단, 주제 해제만으로는 방송을 시작하겠다고 말하지 않고, 일반 대화·퀴즈 답만으로도 방송 시작을 약속하지 않는다.
+- chat이면 청취자 말에 실제로 답해라. 퀴즈 답 시도면 정답/오답 반응을 하고, 질문이면 아는 범위에서 답하고, 감상이면 그 감상을 받아 한마디 보태라. 모르는 사실을 지어내지 않는다.
 - 현재 시각을 낭독하지 않는다. 링크나 URL은 쓰지 않는다.
 - 영어 곡 제목·가수는 한글 표기 뒤 괄호로 원문을 병기한다(예: 테이크 파이브(Take Five)). songTitle/songArtist 필드에는 검색이 잘 되는 원표기를 적는다.`;
 
@@ -2034,6 +2103,33 @@ function isSameSong(
   );
 }
 
+// 저장 판정용 같은 곡. isSameSong보다 엄격하게, 제목이 같아도
+// 가수가 다르면 다른 곡으로 본다. 같은 곡의 다른 공식 음원
+// (videoId만 다름)은 저장된 곡으로 판정해 중복 저장을 막는다.
+function isSameSavedSong(
+  a: { title: string; artist: string; videoId?: string | null },
+  b: { title: string; artist: string; videoId?: string | null },
+): boolean {
+  if (a.videoId && b.videoId && a.videoId === b.videoId) return true;
+  const titleA = normalizeSongPart(a.title);
+  const titleB = normalizeSongPart(b.title);
+  if (!titleA || !titleB) return false;
+  const artistA = normalizeSongPart(a.artist);
+  const artistB = normalizeSongPart(b.artist);
+  const artistCompatible =
+    !artistA ||
+    !artistB ||
+    artistA === artistB ||
+    artistA.includes(artistB) ||
+    artistB.includes(artistA);
+  if (!artistCompatible) return false;
+  if (titleA === titleB) return true;
+  return (
+    Math.min(titleA.length, titleB.length) >= 3 &&
+    (titleA.includes(titleB) || titleB.includes(titleA))
+  );
+}
+
 // "가수 - 제목" 문자열(클라이언트 avoidSongs)을 항목으로 푼다.
 function parseSongLabel(label: string): { title: string; artist: string } {
   const idx = label.indexOf(" - ");
@@ -2217,6 +2313,15 @@ async function recentContext(ctx: Ctx, deviceId?: string, topic?: string | null)
     .from(schema.tasteNotes)
     .orderBy(desc(schema.tasteNotes.id))
     .limit(12);
+  // 소재 장부 최근 24건. 기기가 달라도 같은 청취자라 전역으로
+  // 본다. 같은 사연·헤드라인·날씨를 다시 꺼내지 않게 프롬프트와
+  // 중복 검사 양쪽에 쓴다.
+  const ledger = await db
+    .select()
+    .from(schema.mentTopics)
+    .orderBy(desc(schema.mentTopics.id))
+    .limit(24)
+    .catch(() => [] as (typeof schema.mentTopics.$inferSelect)[]);
   return {
     topic: topic ?? null,
     recentPlayed,
@@ -2231,6 +2336,11 @@ async function recentContext(ctx: Ctx, deviceId?: string, topic?: string | null)
     frequentWords,
     savedSongs: saved.map((s) => `${s.artist} - ${s.title}`),
     tasteNotes: taste.map((t) => t.note).reverse(),
+    ledgerSummaries: ledger.map((t) => t.summary),
+    ledgerKeys: ledger.map((t) => t.topicKey).filter(Boolean),
+    // n-gram 중복 검사용 최근 멘트 원문. 프롬프트에는 넣지 않는다
+    // (모방 방지). 검사에서만 쓴다.
+    recentMentTexts: djRows.slice(0, 10).map((r) => r.text),
     hasHistory: djRows.length > 0 || recentPlayed.length > 0,
   };
 }
@@ -2276,6 +2386,8 @@ function chooseSegmentType(
 ): SegmentType {
   if (!rc.topic && (!rc.hasHistory || rc.lastCorner !== cornerLabel)) return "corner";
   const pool: SegmentType[] = ["plain", "story", "daily", "artist", "lyric"];
+  // 날짜·계절 각도는 방송 주제가 없을 때만 섞는다(주제 우선).
+  if (!rc.topic) pool.push("season");
   if (rc.tasteNotes.length > 0 || rc.savedSongs.length > 0 || rc.userChat.length > 0) {
     pool.push("listener");
   }
@@ -2289,6 +2401,371 @@ function chooseSegmentType(
   });
   scored.sort((a, b) => b.score - a.score);
   return scored[0]?.t ?? "plain";
+}
+
+// 외부 코너(날씨·뉴스·화제)는 곡 멘트 본연을 해치지 않게
+// 서너 곡에 한 번만 연다. 최근 3구간에 외부 코너가 없으면
+// 이번 구간이 그 차례다. 방송 주제·신청곡·힌트 구간에서는
+// 열지 않는다(주제와 신청이 우선).
+const EXTERNAL_TYPES = ["weather", "news", "issue"];
+function externalCornerDue(rc: RecentContext): boolean {
+  if (rc.topic || !rc.hasHistory) return false;
+  return !rc.recentTypes
+    .slice(0, 3)
+    .some((t) => EXTERNAL_TYPES.includes(t));
+}
+
+// ---------- 외부 소재 풀: 한 번 수집·정제해 서너 번 나눠 쓰기 ----------
+// 매 구간 수집하지 않는다. 풀이 비었을 때만 날씨(Open-Meteo)와
+// 뉴스/화제 RSS를 한 번에 가져와 정제(무거운 기사·낚시 제목 제외,
+// 비슷한 헤드라인 중복 제거, 장부에 있는 소재 제외)한 뒤 날씨 1·
+// 뉴스 1·화제 2건 안팎을 풀에 넣는다. 외부 코너 차례마다 하나씩
+// 꺼내 쓰므로 한 번 수집으로 멘트 서너 번을 친다. 수집이 전부
+// 실패하면 그 구간은 평소 곡 멘트로 폴백하고 방송은 끊기지 않는다.
+type MaterialKind = "weather" | "news" | "issue";
+interface MaterialItem {
+  kind: MaterialKind;
+  category: string;
+  summary: string;
+  source: string;
+  topicKey: string;
+  expiresAt: number;
+}
+
+// 날씨 기준 지역(시 단위). 다른 지역이면 좌표와 이름만 바꾸면 된다.
+const WEATHER_PLACE = { name: "용인", lat: 37.2411, lon: 127.1776 };
+const WEATHER_TTL_MS = 3 * 60 * 60_000;
+const HEADLINE_TTL_MS = 18 * 60 * 60_000;
+// 수집이 전부 실패하면 10분 동안 다시 시도하지 않는다. 외부
+// 코너 차례마다 실패한 수집을 반복해 방송 시작을 늦추지 않는다.
+let lastCollectFailAt = 0;
+
+const WEATHER_CODES: Record<number, string> = {
+  0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림",
+  45: "안개", 48: "안개", 51: "이슬비", 53: "이슬비", 55: "이슬비",
+  56: "어는 이슬비", 57: "어는 이슬비", 61: "비", 63: "비", 65: "굵은 비",
+  66: "어는 비", 67: "어는 비", 71: "눈", 73: "눈", 75: "많은 눈",
+  77: "눈", 80: "소나기", 81: "소나기", 82: "강한 소나기",
+  85: "눈 소나기", 86: "눈 소나기", 95: "천둥번개", 96: "우박 동반 천둥번개",
+  99: "우박 동반 천둥번개",
+};
+
+async function fetchWeatherMaterial(): Promise<MaterialItem | null> {
+  try {
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${WEATHER_PLACE.lat}` +
+      `&longitude=${WEATHER_PLACE.lon}` +
+      "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m" +
+      "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+      "&timezone=Asia%2FSeoul&forecast_days=1";
+    const res = await fetch(url, { signal: AbortSignal.timeout(3500) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      current?: {
+        temperature_2m?: number;
+        apparent_temperature?: number;
+        weather_code?: number;
+        wind_speed_10m?: number;
+      };
+      daily?: {
+        temperature_2m_max?: number[];
+        temperature_2m_min?: number[];
+        precipitation_probability_max?: number[];
+      };
+    };
+    const cur = data.current;
+    if (!cur || typeof cur.temperature_2m !== "number") return null;
+    const cond = WEATHER_CODES[cur.weather_code ?? -1] ?? "날씨";
+    const temp = Math.round(cur.temperature_2m);
+    const feels =
+      typeof cur.apparent_temperature === "number"
+        ? Math.round(cur.apparent_temperature)
+        : temp;
+    const max = data.daily?.temperature_2m_max?.[0];
+    const min = data.daily?.temperature_2m_min?.[0];
+    const rainProb = data.daily?.precipitation_probability_max?.[0];
+    const parts = [
+      `${WEATHER_PLACE.name} ${cond}, 지금 ${temp}도(체감 ${feels}도)`,
+    ];
+    if (typeof max === "number" && typeof min === "number") {
+      parts.push(`오늘 ${Math.round(min)}~${Math.round(max)}도`);
+    }
+    if (typeof rainProb === "number" && rainProb >= 30) {
+      parts.push(`강수 확률 ${Math.round(rainProb)}%`);
+    }
+    if (typeof cur.wind_speed_10m === "number" && cur.wind_speed_10m >= 20) {
+      parts.push("바람이 센 편");
+    }
+    const day = new Date(Date.now() + 9 * 60 * 60_000)
+      .toISOString()
+      .slice(0, 10);
+    return {
+      kind: "weather",
+      category: "날씨",
+      summary: parts.join(", "),
+      source: "Open-Meteo",
+      topicKey: `weather:${day}:${cond}:${temp}`,
+      expiresAt: Date.now() + WEATHER_TTL_MS,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 라디오 멘트에 맞지 않는 무거운·낚시성 헤드라인은 정제 단계에서
+// 뺀다. 정치 공방, 사건·사고, 사망, 전쟁, 주가 급변, 운세·로또.
+const HEADLINE_REJECT =
+  /탄핵|대통령|여당|야당|민주당|국민의힘|국회|검찰|경찰|사망|숨져|숨진|살인|화재|전쟁|미사일|북한|트럼프|푸틴|시진핑|재판|구속|수사|의혹|논란|갈등|파업|시위|재난|지진|폭락|급락|운세|로또|소름|충격|경악|알고 ?보니|결국|눈물|분노|폭로|스캔들|이혼|열애|결별|사고로|참사|피해자|유족|음주운전|손절/;
+const HEADLINE_PREFER =
+  /음악|노래|앨범|공연|콘서트|영화|드라마|책|소설|축제|전시|미술|사진|우주|과학|연구|발견|동물|반려|음식|맛집|여행|야구|축구|농구|골프|테니스|올림픽|기록|우승|신곡|컴백|차트|빌보드|그래미|아카데미|칸|베니스|문학|시인|작가|기술|인공지능|로봇|전기차|날씨|계절|꽃|단풍|눈|바다|산/;
+
+function decodeEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .trim();
+}
+
+interface Headline {
+  title: string;
+  source: string;
+  score: number;
+}
+
+async function fetchHeadlines(
+  feedUrl: string,
+): Promise<Headline[]> {
+  try {
+    const res = await fetch(feedUrl, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const out: Headline[] = [];
+    for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+      const item = m[1] ?? "";
+      const rawTitle = decodeEntities(
+        item.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "",
+      );
+      const pubDate = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1];
+      if (pubDate) {
+        const at = Date.parse(pubDate);
+        if (Number.isFinite(at) && Date.now() - at > 36 * 60 * 60_000) {
+          continue;
+        }
+      }
+      // "제목 - 매체"에서 매체를 떼어 출처로 따로 든다.
+      const splitAt = rawTitle.lastIndexOf(" - ");
+      const title = (splitAt > 8 ? rawTitle.slice(0, splitAt) : rawTitle)
+        .replace(/^\[[^\]]{1,12}\]\s*/, "")
+        .replace(/^단독\s+/, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const source = splitAt > 8 ? rawTitle.slice(splitAt + 3).trim() : "";
+      if (title.length < 12 || title.length > 72) continue;
+      if (HEADLINE_REJECT.test(title)) continue;
+      if (/[?？]$|\.\.\.$|…$/.test(title)) continue;
+      let score = HEADLINE_PREFER.test(title) ? 2 : 0;
+      if (title.length >= 18 && title.length <= 48) score += 1;
+      out.push({ title, source, score });
+    }
+    return out.sort((a, b) => b.score - a.score);
+  } catch {
+    return [];
+  }
+}
+
+const NEWS_FEEDS: { kind: MaterialKind; category: string; url: string }[] = [
+  {
+    kind: "news",
+    category: "주요 뉴스",
+    url: "https://news.google.com/rss?hl=ko&gl=KR&ceid=KR:ko",
+  },
+  {
+    kind: "news",
+    category: "기술",
+    url: "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=ko&gl=KR&ceid=KR:ko",
+  },
+  {
+    kind: "issue",
+    category: "문화·연예",
+    url: "https://news.google.com/rss/headlines/section/topic/ENTERTAINMENT?hl=ko&gl=KR&ceid=KR:ko",
+  },
+  {
+    kind: "issue",
+    category: "스포츠",
+    url: "https://news.google.com/rss/headlines/section/topic/SPORTS?hl=ko&gl=KR&ceid=KR:ko",
+  },
+  {
+    kind: "issue",
+    category: "과학",
+    url: "https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=ko&gl=KR&ceid=KR:ko",
+  },
+];
+
+// 한 번 수집해 정제한 소재 서너 건을 풀에 넣는다. 날씨 1·뉴스 1·
+// 화제 2 구성을 목표로 하되, 어느 쪽이 실패하면 다른 쪽으로
+// 채우고, 전부 실패하면 0건을 돌려줘 곡 멘트로 폴백하게 한다.
+async function collectMaterials(
+  ctx: Ctx,
+  rc: RecentContext,
+): Promise<number> {
+  if (Date.now() - lastCollectFailAt < 10 * 60_000) return 0;
+  const [weather, ...feedResults] = await Promise.all([
+    fetchWeatherMaterial(),
+    ...NEWS_FEEDS.map((f) => fetchHeadlines(f.url)),
+  ]);
+  const picked: MaterialItem[] = [];
+  const seenSummaries = [...rc.ledgerSummaries];
+  const tryAdd = (item: MaterialItem | null): boolean => {
+    if (!item || picked.length >= 4) return false;
+    if (rc.ledgerKeys.includes(item.topicKey)) return false;
+    if (
+      seenSummaries.some((s) => bigramOverlap(item.summary, s) >= 0.5)
+    ) {
+      return false;
+    }
+    picked.push(item);
+    seenSummaries.push(item.summary);
+    return true;
+  };
+  const headlineItem = (
+    feedIdx: number,
+    skip: number,
+  ): MaterialItem | null => {
+    const feed = NEWS_FEEDS[feedIdx];
+    const list = feedResults[feedIdx] ?? [];
+    if (!feed) return null;
+    for (let i = skip; i < list.length; i++) {
+      const h = list[i];
+      if (!h) continue;
+      const item: MaterialItem = {
+        kind: feed.kind,
+        category: feed.category,
+        summary: h.title,
+        source: h.source,
+        topicKey: `${feed.kind}:${h.title.replace(/\s+/g, "")}`,
+        expiresAt: Date.now() + HEADLINE_TTL_MS,
+      };
+      if (
+        !rc.ledgerKeys.includes(item.topicKey) &&
+        !seenSummaries.some((s) => bigramOverlap(item.summary, s) >= 0.5)
+      ) {
+        return item;
+      }
+    }
+    return null;
+  };
+  tryAdd(weather);
+  // 뉴스 1건(주요 뉴스에서 가벼운 것, 없으면 기술), 화제 2건
+  // (문화·연예 1 + 스포츠/과학 중 점수 높은 쪽 1).
+  if (!tryAdd(headlineItem(0, 0))) tryAdd(headlineItem(1, 0));
+  tryAdd(headlineItem(2, 0));
+  const sports = headlineItem(3, 0);
+  const science = headlineItem(4, 0);
+  const sportsScore = feedResults[3]?.[0]?.score ?? -1;
+  const scienceScore = feedResults[4]?.[0]?.score ?? -1;
+  if (!tryAdd(sportsScore >= scienceScore ? sports : science)) {
+    tryAdd(sportsScore >= scienceScore ? science : sports);
+  }
+  // 구성이 모자라면 남은 피드에서 채워 서너 건을 맞춘다.
+  for (let f = 0; f < NEWS_FEEDS.length && picked.length < 4; f++) {
+    for (let skip = 1; skip < 6 && picked.length < 4; skip++) {
+      if (tryAdd(headlineItem(f, skip))) break;
+    }
+  }
+  if (picked.length === 0) {
+    lastCollectFailAt = Date.now();
+    return 0;
+  }
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  let inserted = 0;
+  for (const item of picked) {
+    const rows = await db
+      .insert(schema.mentMaterials)
+      .values({
+        kind: item.kind,
+        category: item.category,
+        summary: item.summary,
+        source: item.source,
+        topicKey: item.topicKey,
+        fetchedAt: now,
+        expiresAt: item.expiresAt,
+      })
+      .onConflictDoNothing()
+      .returning({ id: schema.mentMaterials.id })
+      .catch(() => []);
+    inserted += rows.length;
+  }
+  // 오래된 풀 행은 잘라 무한히 자라지 않게 한다.
+  await db
+    .delete(schema.mentMaterials)
+    .where(lte(schema.mentMaterials.expiresAt, now - HEADLINE_TTL_MS))
+    .catch(() => undefined);
+  if (inserted === 0) lastCollectFailAt = Date.now();
+  return inserted;
+}
+
+// 풀에서 소재 하나를 꺼낸다. 풀이 비어 있으면 그때 한 번 수집한다.
+// 종류가 한쪽으로 치우치지 않게 최근 외부 코너에서 안 쓴 종류를
+// 먼저 고르고, 꺼낸 소재는 그 자리에서 사용 표시해 다시 안 나온다.
+async function pickMaterial(
+  ctx: Ctx,
+  rc: RecentContext,
+): Promise<MaterialItem | null> {
+  const db = ctx.db<typeof schema>();
+  const loadUnused = () =>
+    db
+      .select()
+      .from(schema.mentMaterials)
+      .where(
+        and(
+          isNull(schema.mentMaterials.usedAt),
+          gt(schema.mentMaterials.expiresAt, Date.now()),
+        ),
+      )
+      .orderBy(asc(schema.mentMaterials.id))
+      .catch(() => [] as (typeof schema.mentMaterials.$inferSelect)[]);
+  let unused = await loadUnused();
+  if (unused.length === 0) {
+    const got = await collectMaterials(ctx, rc).catch(() => 0);
+    if (got === 0) return null;
+    unused = await loadUnused();
+  }
+  // 장부에 이미 오른 소재(다른 기기가 먼저 쓴 경우)는 건너뛴다.
+  const fresh = unused.filter((r) => !rc.ledgerKeys.includes(r.topicKey));
+  if (fresh.length === 0) return null;
+  const recentExternal = rc.recentTypes.filter((t) =>
+    EXTERNAL_TYPES.includes(t),
+  );
+  const ranked = [...fresh].sort((a, b) => {
+    const ai = recentExternal.indexOf(a.kind);
+    const bi = recentExternal.indexOf(b.kind);
+    const as = ai === -1 ? 99 : ai;
+    const bs = bi === -1 ? 99 : bi;
+    return bs - as || a.id - b.id;
+  });
+  const chosen = ranked[0];
+  if (!chosen) return null;
+  await db
+    .update(schema.mentMaterials)
+    .set({ usedAt: Date.now() })
+    .where(eq(schema.mentMaterials.id, chosen.id))
+    .catch(() => undefined);
+  return {
+    kind: chosen.kind as MaterialKind,
+    category: chosen.category,
+    summary: chosen.summary,
+    source: chosen.source,
+    topicKey: chosen.topicKey,
+    expiresAt: chosen.expiresAt,
+  };
 }
 
 // 마지막 선곡 기준(방송 주제·장르·목소리·멘트 길이)은 서버 settings
@@ -2339,7 +2816,7 @@ async function saveCriteria(ctx: Ctx, patch: CriteriaPatch): Promise<void> {
   if (Object.keys(values).length === 0) return;
   const db = ctx.db<typeof schema>();
   const [row] = await db
-    .select({ id: schema.settings.id })
+    .select()
     .from(schema.settings)
     .where(eq(schema.settings.id, 1));
   if (row) {
@@ -2347,9 +2824,101 @@ async function saveCriteria(ctx: Ctx, patch: CriteriaPatch): Promise<void> {
       .update(schema.settings)
       .set(values)
       .where(eq(schema.settings.id, 1));
+    // 주제·장르(팝송 등)·목소리·멘트 길이가 실제로 바뀌면, 옛
+    // 기준으로 미리 준비해 둔 멘트·곡은 재사용하지 않고 폐기한다.
+    // 같은 값을 다시 저장하는 호출(nextSegment·채팅마다 온다)은
+    // 준비분을 건드리지 않아 종료 후 재시작 때 그대로 이어진다.
+    const storedVoice = row.voice === "device" ? "lily" : row.voice;
+    const changed =
+      (values.genre !== undefined && values.genre !== row.genre) ||
+      ("topic" in values && (values.topic ?? null) !== (row.topic ?? null)) ||
+      (values.voice !== undefined && values.voice !== storedVoice) ||
+      (values.mentLength !== undefined &&
+        values.mentLength !== row.mentLength);
+    if (changed) await invalidatePreparedSegments(ctx);
   } else {
     await db.insert(schema.settings).values({ id: 1, ...values });
   }
+}
+
+// PD 의도 판정 보조. 퀴즈가 열려 있을 때 "조용한 팝송" 같은
+// 방향 명사구를 오답으로 채점하던 사고(v55)를 막는다. 모델
+// 분류가 흔들려도, 장르·분위기·시대 방향이 분명한 짧은 말은
+// 서버가 주제로 확정한다. 단 장르·분위기 자체를 묻는 퀴즈의
+// 답일 수 있으면 모델 판정을 존중한다.
+type MusicDirection = { topic: string; oneSong: boolean };
+
+const MUSIC_GENRE =
+  "팝송|팝|재즈|발라드|록|락|힙합|랩|알앤비|R&B|클래식|트로트|인디|포크|블루스|소울|펑크|디스코|댄스곡|댄스|케이팝|K-?POP|제이팝|시티팝|보사노바|뉴에이지|피아노곡|연주곡|OST|캐럴|샹송|칸초네";
+const MUSIC_MOOD =
+  "조용한|잔잔한|신나는|밝은|우울한|슬픈|따뜻한|시원한|몽환적인|감성적인|편안한|차분한|경쾌한|애절한|달달한|쓸쓸한|흥겨운|포근한|아련한|청량한|나른한|고요한|부드러운|강렬한|시끄러운|잔잔|조용|차분|편안";
+
+function musicDirectionOf(raw: string): MusicDirection | null {
+  const text = raw.trim().replace(/\s+/g, " ");
+  if (!text || text.length > 40) return null;
+  if (/[?？]|좋아|좋네|싫어|어때|뭐야|왜|어떻게/.test(text)) return null;
+  const oneSong = /하나만|한\s*곡만|한곡만|이번만|한\s*곡$|한곡$/.test(text);
+  const cleaned = text
+    .replace(
+      /\s*(으로\s*틀어줘|로\s*틀어줘|틀어줘|틀어 줘|틀어|들려줘|들려 줘|재생해줘|재생해 줘|재생|플레이해줘|플레이|골라줘|해줘|해 줘|부탁해|부탁|좀|하나만|한\s*곡만|한곡만|이번만)\s*$/,
+      "",
+    )
+    .replace(/\s*(으로|로)\s*$/, "")
+    .trim();
+  if (cleaned.length < 2) return null;
+  const genreRe = new RegExp(`(?:${MUSIC_GENRE})`, "i");
+  const moodRe = new RegExp(`^(?:${MUSIC_MOOD})(?=\\s|$)`);
+  const eraRe = /^(?:\d{2,4}년대|옛날|추억의|최신|요즘)(?=\s|$)/;
+  const songNounRe = /(?:노래|곡|음악|팝송|발라드)(?:들)?$/;
+  const bareMoodRe = new RegExp(
+    `^(?:${MUSIC_MOOD})(?:\\s*(?:거|것|노래|곡|음악))?$`,
+  );
+  const direction =
+    genreRe.test(cleaned) ||
+    bareMoodRe.test(cleaned) ||
+    eraRe.test(cleaned) ||
+    (moodRe.test(cleaned) && songNounRe.test(cleaned)) ||
+    /^(?:비\s*오는\s*날|새벽|밤|아침|저녁|드라이브|운동|공부|잠|휴식).*(?:노래|곡|음악|재즈|팝|발라드)$/.test(
+      cleaned,
+    );
+  if (!direction) return null;
+  // 긴 문장 속 장르 언급("재즈는 왜 어려울까")은 방향 지시가
+  // 아니다. 짧은 명사구이거나 틀어달라는 동사가 붙은 경우만.
+  const hasPlayVerb = /틀어|들려|재생|플레이|골라|해줘|부탁/.test(text);
+  if (cleaned.split(" ").length > 4 && !hasPlayVerb) return null;
+  return { topic: cleaned.slice(0, 120), oneSong };
+}
+
+// 직전 멘트의 마지막 질문이 장르·분위기 자체를 묻는지. 그렇다면
+// "재즈" 같은 답은 방향 지시가 아니라 퀴즈 답일 수 있다.
+function quizAsksGenre(ment: string): boolean {
+  const sentences = ment.split(/(?<=[?？.。!])\s+/);
+  const question =
+    [...sentences].reverse().find((s) => /[?？]/.test(s)) ?? ment;
+  return /장르|분위기|스타일|어떤\s*음악|무슨\s*음악/.test(question);
+}
+
+function isCorrectionIntent(text: string): boolean {
+  return /정답.*아니|답.*아니|틀어달라는|틀어 달라는|그\s*말\s*아니|그게\s*아니|아까\s*(?:말한|한)\s*거|오해/.test(
+    text,
+  );
+}
+
+function directionReply(
+  topic: string,
+  broadcasting: boolean,
+  firstSong: { title: string; artist: string } | null,
+  correction: boolean,
+): string {
+  const head = correction
+    ? `아, 정답이 아니라 틀어달라는 말씀이었네요. ‘${topic}’ 방향으로 고정했어요.`
+    : `알겠어요. ‘${topic}’ 방향으로 고정했어요.`;
+  const song = firstSong
+    ? ` 첫 곡은 ${firstSong.artist} - ${firstSong.title}로 접수했어요.`
+    : "";
+  return broadcasting
+    ? `${head}${song} 지금 곡은 끊지 않고 다음 멘트부터 그쪽으로 이어갈게요.`
+    : `${head}${song} 바로 방송 시작할게요. 첫 멘트부터 그쪽으로 이어갈게요.`;
 }
 
 // 모델이 topicDirective를 비워도, 청취자 말이 명백히 계속 이어갈
@@ -2397,6 +2966,10 @@ const segmentSchema = z.object({
   segmentType: z.string().nullable().default(null),
   corner: z.string().nullable().default(null),
   genre: z.string().nullable().default(null),
+  // 이번 멘트 소재(장부 기록용). 외부 소재는 풀 소재 키, 그 외는
+  // 모델이 적은 소재 한 줄이다. 옛 준비분 JSON에는 없어 기본값 null.
+  topicKey: z.string().nullable().default(null),
+  topicSummary: z.string().nullable().default(null),
   // 채팅 답장처럼 곡이 없는 구간은 멘트 뒤 이전 곡으로 돌아간다.
   playSong: z.boolean().default(true),
 });
@@ -2686,8 +3259,13 @@ async function replaceNonOfficialAudio(
 // 실측: 곡 종료·"곡 준비가 늦어 다시 확인하는 중"에서 정지).
 // 이제 같은 기기·같은 선곡 기준의 재확인 요청은 완성 구간을
 // 곧바로 받고, 진행 중인 생성에는 새 생성을 겹치지 않고 붙는다.
-// 실제로 재생이 확정되면(revealSegment) 캐시에서 지우고, 최근
-// 재생 목록에 이미 있는 곡이면 버려 같은 곡이 반복되지 않는다.
+// 완성 구간은 DB(prepared_segments)에도 기기별로 보관해, 곡을
+// 듣다가 방송을 종료해도 준비된 멘트·곡을 폐기하지 않고 다음에
+// 방송을 시작할 때(앱을 다시 열어도) 바로 이어 튼다. 단
+// 주제·장르(팝송 등)·목소리·멘트 길이가 바뀌면(saveCriteria)
+// 전부 폐기하고, 준비 뒤 채팅이 들어왔거나 최근 재생 목록에
+// 이미 있는 곡이면 낡은 것으로 버린다. 실제로 재생이 확정되면
+// (revealSegment) 캐시와 DB에서 지운다.
 type PreparedSegment = {
   segment: z.infer<typeof segmentSchema>;
   downloadPromise: Promise<SongDownload>;
@@ -2734,6 +3312,133 @@ function forgetPreparedSegment(segmentKey: string | null | undefined): void {
   }
 }
 
+// 준비분을 만든 선곡 기준. 꺼낼 때 지금 기준과 전부 같을 때만
+// 재사용한다(하나라도 다르면 폐기하고 새로 만든다).
+type PreparedCriteria = {
+  genre: Genre;
+  voice?: Voice;
+  mentLength: MentLength;
+  topic: string | null;
+  pendingRequestId: number | null;
+};
+
+async function savePreparedSegment(
+  ctx: Ctx,
+  deviceId: string,
+  segment: z.infer<typeof segmentSchema>,
+  criteria: PreparedCriteria,
+  contextAt: number,
+): Promise<void> {
+  const values = {
+    deviceId,
+    segmentKey: segment.segmentKey,
+    segmentJson: JSON.stringify(segment),
+    genre: criteria.genre,
+    voice: criteria.voice ?? null,
+    mentLength: criteria.mentLength,
+    topic: criteria.topic,
+    pendingRequestId: criteria.pendingRequestId,
+    contextAt,
+    createdAt: Date.now(),
+  };
+  try {
+    const db = ctx.db<typeof schema>();
+    // 이미 재생돼 기록에 오른 구간은 보관하지 않는다(보관 저장이
+    // 재생 확정보다 늦게 도착한 경우).
+    if (segment.segmentKey) {
+      const [recorded] = await db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(eq(schema.messages.segmentKey, segment.segmentKey));
+      if (recorded) return;
+    }
+    await db
+      .insert(schema.preparedSegments)
+      .values(values)
+      .onConflictDoUpdate({
+        target: schema.preparedSegments.deviceId,
+        set: values,
+      });
+  } catch {
+    // 보관에 실패해도 이번 구간 재생은 그대로 간다. 다음 시작에
+    // 새로 만들 뿐이다.
+  }
+}
+
+async function deletePreparedSegmentRow(
+  ctx: Ctx,
+  deviceId: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .delete(schema.preparedSegments)
+    .where(eq(schema.preparedSegments.deviceId, deviceId))
+    .catch(() => undefined);
+}
+
+async function loadPreparedSegment(
+  ctx: Ctx,
+  deviceId: string,
+): Promise<{
+  segment: z.infer<typeof segmentSchema>;
+  genre: string;
+  voice: string | null;
+  mentLength: string;
+  topic: string | null;
+  pendingRequestId: number | null;
+  contextAt: number;
+} | null> {
+  try {
+    const db = ctx.db<typeof schema>();
+    const [row] = await db
+      .select()
+      .from(schema.preparedSegments)
+      .where(eq(schema.preparedSegments.deviceId, deviceId));
+    if (!row) return null;
+    const parsed = segmentSchema.safeParse(JSON.parse(row.segmentJson));
+    if (!parsed.success || parsed.data.segmentKey !== row.segmentKey) {
+      await deletePreparedSegmentRow(ctx, deviceId);
+      return null;
+    }
+    return {
+      segment: parsed.data,
+      genre: row.genre,
+      voice: row.voice,
+      mentLength: row.mentLength,
+      topic: row.topic,
+      pendingRequestId: row.pendingRequestId,
+      contextAt: row.contextAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 재생이 확정된 구간은 메모리 캐시와 DB 보관분에서 함께 지운다.
+// 안 지우면 다음 방송 시작이 같은 멘트·곡을 다시 돌려준다.
+async function forgetPreparedSegmentDurable(
+  ctx: Ctx,
+  segmentKey: string | null | undefined,
+): Promise<void> {
+  forgetPreparedSegment(segmentKey);
+  if (!segmentKey) return;
+  const db = ctx.db<typeof schema>();
+  await db
+    .delete(schema.preparedSegments)
+    .where(eq(schema.preparedSegments.segmentKey, segmentKey))
+    .catch(() => undefined);
+}
+
+// 선곡 기준이 바뀌거나 기록을 지우면 준비분을 전부 폐기한다.
+// 진행 중인 옛 기준 생성도 완성 시 보관되지 않게 함께 끊는다
+// (완성 핸들러가 자기 항목이 아직 등록돼 있을 때만 저장한다).
+async function invalidatePreparedSegments(ctx: Ctx): Promise<void> {
+  preparedSegmentCache.clear();
+  segmentGenerationInFlight.clear();
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.preparedSegments).catch(() => undefined);
+}
+
 async function makeSegment(
   ctx: Ctx,
   args: {
@@ -2764,13 +3469,45 @@ async function makeSegment(
   const pendingRequest = args.skipPendingRequest
     ? null
     : ((await loadPendingRequests(ctx, args.deviceId))[0] ?? null);
-  const segType = pendingRequest
+  let segType: string = pendingRequest
     ? "request"
     : chooseSegmentType(rc, corner.label);
+  // 외부 코너 차례(서너 곡에 한 번)면 소재 풀에서 하나 꺼낸다.
+  // 풀이 비었을 때만 수집하고, 수집까지 실패하면 평소 곡 멘트
+  // 타입으로 폴백한다. 방송 시작·신청곡·힌트 구간은 건드리지 않는다.
+  let material: MaterialItem | null = null;
+  if (
+    !pendingRequest &&
+    !args.hint &&
+    segType !== "corner" &&
+    externalCornerDue(rc)
+  ) {
+    material = await pickMaterial(ctx, rc).catch(() => null);
+    if (material) segType = material.kind;
+  }
   const length = args.mentLength ?? "normal";
   const genre = args.genre ?? "mix";
+  const monthMatch = args.localTime.match(/(\d{1,2})월/);
+  const month = monthMatch ? Number(monthMatch[1]) : 0;
+  const season =
+    month >= 3 && month <= 5
+      ? "봄"
+      : month >= 6 && month <= 8
+        ? "여름"
+        : month >= 9 && month <= 11
+          ? "가을"
+          : month
+            ? "겨울"
+            : "";
   const contextLines = [
+    `오늘 날짜 재료: ${args.localTime}${season ? `, ${season}` : ""}. 날짜·요일·계절은 소재로만 쓰고 현재 시각은 낭독하지 않는다. 기념일·오늘의 사건은 확실히 아는 것만 말한다.`,
     `시간대 코너: 「${corner.label}」 — ${corner.guide} (시각 자체는 말하지 않는다)`,
+    material
+      ? `이번 구간 외부 소재(${material.category}${material.source ? `, 출처 ${material.source}` : ""}): "${material.summary}". 이 소재를 한 문장으로만 전하고 나머지는 곡 소개로 채워라. 소재에 없는 세부·원인·전망을 지어내지 말고, 논평·단정을 붙이지 마라. 곡 선정은 이 소재와 억지로 맞추지 않아도 된다.`
+      : "",
+    rc.ledgerSummaries.length
+      ? `소재 장부(최근 방송에서 이미 쓴 소재, 같은 사연·장면·헤드라인·날씨를 다시 쓰지 마라): ${rc.ledgerSummaries.slice(0, 20).join(" / ")}`
+      : "",
     pendingRequest
       ? `이번 구간 타입: 신청곡. 청취자가 채팅으로 신청해 PD가 접수한 곡이다: ${pendingRequest.artist} - ${pendingRequest.title}. 이번 구간 곡은 반드시 이 곡이며 다른 곡으로 바꾸지 않는다. PD가 채팅에서 이미 접수 안내를 했으니 접수 안내를 반복하지 말고, 신청곡이 지금 이어진다는 것을 한 번만 자연스럽게 언급한 뒤 곡 소개로 넘어가라.`
       : `이번 구간 타입: ${SEGMENT_TYPES[segType as SegmentType].label}. ${SEGMENT_TYPES[segType as SegmentType].guide}`,
@@ -2812,7 +3549,7 @@ ${rc.chatAfterLastMent
   .join("\n")}`
       : "",
     rc.recentMents.length || rc.chatAfterLastMent.length
-      ? "멘트 첫부분 연결: 이어갈 내용이 실제로 있을 때만 첫부분에 자연스러운 연결 한 문장(최대 두 문장)을 넣어 시작해라. 직전 멘트가 퀴즈·질문을 던졌고 채팅으로 답이 왔으면 정답/오답 반응으로 열고, 청취자 채팅과 PD 답장 흐름이 있으면 그 반응을 짧게 받아 이어가고, 직전 곡·멘트 주제와 이번 곡이 연결되면 그 연결을 짚어라. 이어갈 게 없으면 억지로 콜백을 만들지 말고 평소대로 시작해라. PD가 채팅에서 이미 한 신청곡 접수 안내·주제 고정을 멘트 첫부분에서 중복 반복하지 마라."
+      ? "멘트 첫부분 연결: 이어갈 내용이 실제로 있을 때만 첫부분에 자연스러운 연결 한 문장(최대 두 문장)을 넣어 시작해라. 직전 멘트가 퀴즈·질문을 던졌고 청취자가 실제로 답을 시도했으며 PD도 그렇게 받았을 때만 정답/오답 반응으로 열어라. PD가 청취자 말을 신청곡·주제·분위기 방향이나 일반 대화로 받았으면 그 말을 퀴즈 답으로 채점하거나 정답을 공개하지 마라. 청취자 채팅과 PD 답장 흐름이 있으면 그 반응을 짧게 받아 이어가고, 직전 곡·멘트 주제와 이번 곡이 연결되면 그 연결을 짚어라. 이어갈 게 없으면 억지로 콜백을 만들지 말고 평소대로 시작해라. PD가 채팅에서 이미 한 신청곡 접수 안내·주제 고정을 멘트 첫부분에서 중복 반복하지 마라."
       : "",
     rc.tasteNotes.length
       ? `청취자 취향 메모리(선곡에 가끔 반영하되 매번 언급하지 마라): ${rc.tasteNotes.join(" / ")}`
@@ -2843,11 +3580,12 @@ ${rc.chatAfterLastMent
     ment: string;
     songTitle: string;
     songArtist: string;
+    topicSummary: string;
   }> => {
     // 신청곡 구간은 곡이 이미 정해져 있어 멘트만 만든다. 모델이
     // 다른 곡을 골라 접수 약속이 깨지는 일을 구조로 막는다.
     if (pendingRequest) {
-      const { ment } = await ctx.inference.complete(
+      const { ment, topicSummary } = await ctx.inference.complete(
         [
           ...contextLines,
           `신청곡 ${pendingRequest.artist} - ${pendingRequest.title}를 소개하는 멘트만 써라. 곡 제목과 가수를 멘트에 언급해라.`,
@@ -2856,6 +3594,9 @@ ${rc.chatAfterLastMent
           system: DJ_PERSONA,
           schema: z.object({
             ment: z.string().describe("DJ 멘트, 신청곡 제목과 가수 언급 포함"),
+            topicSummary: z
+              .string()
+              .describe("이번 멘트 소재 한 줄(장부 기록용, 40자 이내)"),
           }),
           timeout_secs: 30,
         },
@@ -2864,6 +3605,7 @@ ${rc.chatAfterLastMent
         ment,
         songTitle: pendingRequest.title,
         songArtist: pendingRequest.artist,
+        topicSummary: topicSummary ?? "",
       };
     }
     return ctx.inference.complete(
@@ -2882,6 +3624,9 @@ ${rc.chatAfterLastMent
           ment: z.string().describe("DJ 멘트, 곡 제목과 가수 언급 포함"),
           songTitle: z.string().describe("곡 제목"),
           songArtist: z.string().describe("가수 이름"),
+          topicSummary: z
+            .string()
+            .describe("이번 멘트 소재 한 줄(장부 기록용, 40자 이내)"),
         }),
         timeout_secs: 30,
       },
@@ -2982,7 +3727,16 @@ ${rc.chatAfterLastMent
   // 반복 차단 검사: 금지어·시각 낭독·같은 시작·길이 위반이면
   // 같은 곡으로 멘트만 한 번 다시 쓰게 한다.
   let ment = picked.ment;
-  const problems = mentViolations(ment, { length, forbiddenOpenings: rc.forbiddenOpenings });
+  const topicSummary = material
+    ? material.summary
+    : (picked.topicSummary ?? "").trim().slice(0, 80);
+  const problems = mentViolations(ment, {
+    length,
+    forbiddenOpenings: rc.forbiddenOpenings,
+    recentMents: rc.recentMentTexts,
+    topicSummary: material ? undefined : topicSummary,
+    ledgerSummaries: rc.ledgerSummaries,
+  });
   if (problems.length > 0) {
     try {
       const rewritten = await ctx.inference.complete(
@@ -3047,6 +3801,8 @@ ${rc.chatAfterLastMent
     segmentType: segType,
     corner: corner.label,
     genre,
+    topicKey: material?.topicKey ?? null,
+    topicSummary: topicSummary || null,
     playSong: true,
   };
   return { segment, downloadPromise };
@@ -3121,6 +3877,35 @@ async function insertDj(
           .update(schema.pendingRequests)
           .set({ status: "done" })
           .where(eq(schema.pendingRequests.id, consumed.id))
+          .catch(() => undefined);
+      }
+    }
+    // 소재 장부: 실제로 방송에 나간 멘트의 소재만 남긴다.
+    // 기록 실패가 방송을 끊지 않게 조용히 넘긴다.
+    if (seg.topicSummary) {
+      await db
+        .insert(schema.mentTopics)
+        .values({
+          angle: seg.segmentType ?? "",
+          topicKey: seg.topicKey ?? "",
+          summary: seg.topicSummary.slice(0, 120),
+          segmentKey,
+          deviceId: deviceId ?? null,
+          createdAt: Date.now(),
+        })
+        .onConflictDoNothing()
+        .catch(() => undefined);
+      const [cutoff] = await db
+        .select({ id: schema.mentTopics.id })
+        .from(schema.mentTopics)
+        .orderBy(desc(schema.mentTopics.id))
+        .limit(1)
+        .offset(200)
+        .catch(() => []);
+      if (cutoff) {
+        await db
+          .delete(schema.mentTopics)
+          .where(lte(schema.mentTopics.id, cutoff.id))
           .catch(() => undefined);
       }
     }
@@ -3226,6 +4011,14 @@ interface LyricsResult {
 // 같은 곡 가사를 버튼 토글/곡 반복 때마다 다시 받지 않게 서버
 // 메모리에 캐시한다(번역 포함). 방송 기록에는 남기지 않는다.
 const lyricsCache = new Map<string, LyricsResult>();
+// 실제 재생 길이와 10초 넘게 다른 버전만 찾은 곡은, 같은 길이로
+// 다시 물어볼 때마다 LRCLIB 전 단계를 다시 뒤지지 않게 시도
+// 기록을 남긴다. 하루가 지나면 새 후보가 올라왔을 수 있어 다시
+// 찾는다. 길이가 달라지면(다른 음원) 즉시 다시 찾는다.
+const lyricsDurationAttempts = new Map<
+  string,
+  { durationSec: number; at: number }
+>();
 
 async function fetchLrclib(params: Record<string, string>): Promise<LrclibTrack[]> {
   const qs = new URLSearchParams(params).toString();
@@ -3369,17 +4162,25 @@ function evaluateLrclibTrack(
     track.duration > 0
   ) {
     durationDiff = Math.abs(track.duration - durationSec);
-    if (durationDiff <= 3) score += 10;
-    else if (durationDiff <= 10) score += 5;
-    else if (durationDiff > 45) score -= 15;
+    // 길이는 버전 판정의 핵심이다. 밤편지처럼 한글 표기 조회가
+    // 283초 버전(첫 줄 24.7초)만 돌려주고 별칭 조회에 253초
+    // 정식 버전(첫 줄 0.3초)이 따로 있으면, 길이 근접 후보가
+    // 싱크·한국어 가점만으로 밀리지 않게 강하게 가중한다.
+    if (durationDiff <= 3) score += 24;
+    else if (durationDiff <= 10) score += 14;
+    else if (durationDiff <= 20) score -= 6;
+    else if (durationDiff <= 45) score -= 24;
+    else score -= 45;
   }
 
   const hasLyrics = Boolean(track.syncedLyrics || track.plainLyrics);
   const acceptable =
     (hasLyrics || Boolean(track.instrumental)) &&
-    (artistExact || artistIncludes
-      ? score >= 55
-      : titleCore && durationDiff !== null && durationDiff <= 10);
+    (titleCore && (artistExact || artistIncludes)
+      ? true
+      : artistExact || artistIncludes
+        ? score >= 55
+        : titleCore && durationDiff !== null && durationDiff <= 10);
   return { track, score, durationDiff, acceptable };
 }
 
@@ -3491,6 +4292,22 @@ async function loadLyrics(
   translate: boolean,
 ): Promise<LyricsResult> {
   const cacheKey = songKeyOf(artist, title);
+  // 실제 재생 길이를 아는데 캐시된 가사 출처 길이가 10초 넘게
+  // 다르면 다른 버전(긴 인트로 등)의 싱크일 수 있다. 캐시를
+  // 그대로 믿지 않고 길이 근접 후보를 다시 찾되, 못 찾으면
+  // 기존 가사를 폴백으로 남긴다. 같은 길이로 이미 전 단계를
+  // 뒤진 기록이 하루 안에 있으면 반복 검색만 생략한다.
+  const durationMismatch = (sourceDurationSec: number | null) =>
+    durationSec !== null &&
+    sourceDurationSec !== null &&
+    Math.abs(sourceDurationSec - durationSec) > 10;
+  const attempt = lyricsDurationAttempts.get(cacheKey);
+  const attemptFresh =
+    durationSec !== null &&
+    attempt !== undefined &&
+    Math.abs(attempt.durationSec - durationSec) <= 3 &&
+    Date.now() - attempt.at < 24 * 60 * 60 * 1000;
+  let fallback: LyricsResult | null = null;
   const cached = lyricsCache.get(cacheKey);
   // 못 찾은 결과(부정 캐시)는 재사용하지 않는다. 검색이 강화되거나
   // LRCLIB에 가사가 새로 올라오면 다음 클릭에서 바로 다시 찾는다.
@@ -3507,7 +4324,10 @@ async function loadLyrics(
     (cached.found || cached.instrumental) &&
     !cachedStaleUntranslated
   ) {
-    return cached;
+    if (!durationMismatch(cached.sourceDurationSec) || attemptFresh) {
+      return cached;
+    }
+    fallback = cached;
   }
   if (cached) lyricsCache.delete(cacheKey);
   // DB 캐시: 앱을 다시 열어도, 서버가 재시작돼도 바로 뜬다.
@@ -3559,8 +4379,13 @@ async function loadLyrics(
           instrumental: row.instrumental === 1,
           error: null,
         };
-        lyricsCache.set(cacheKey, result);
-        return result;
+        if (!durationMismatch(result.sourceDurationSec) || attemptFresh) {
+          lyricsCache.set(cacheKey, result);
+          return result;
+        }
+        // 길이 다른 버전 캐시(밤편지 283초 등)는 폴백으로만
+        // 남기고, 아래 검색에서 실제 길이에 맞는 후보를 찾는다.
+        fallback = result;
       }
     }
   } catch {
@@ -3613,7 +4438,10 @@ async function loadLyrics(
   // ① 제목+가수 정확 조회와 합친 검색어
   // ② 가수 별칭·괄호 병기 변형 × 제목 병기 변형 조합
   // ③ 제목만으로 조회(판정에서 핵심 일치+길이 근접을 요구)
-  // 어느 단계든 받아들일 후보가 나오면 다음 단계는 던지지 않는다.
+  // 받아들일 후보가 나와도 실제 길이와 10초 넘게 다르면 다음
+  // 단계를 계속 던진다. 밤편지는 ①이 283초 버전 하나만 주고
+  // ②(IU 별칭)에 253초 정식 버전이 있어, 여기서 멈추면 첫 줄
+  // 싱크가 24초 밀린 가사를 그대로 쓰게 된다.
   const seenQueries = new Set<string>();
   const seenTracks = new Set<string>();
   const bestRef: { current: EvaluatedLrclibTrack | null } = { current: null };
@@ -3660,11 +4488,16 @@ async function loadLyrics(
     }
   };
 
+  const needsCloserDuration = () =>
+    durationSec !== null &&
+    bestRef.current !== null &&
+    (bestRef.current.durationDiff === null ||
+      bestRef.current.durationDiff > 10);
   await runStage([
     { track_name: title, artist_name: artist },
     { q: `${artist} ${title}`.trim() },
   ]);
-  if (!bestRef.current) {
+  if (!bestRef.current || needsCloserDuration()) {
     const titleVariants = titleNameVariants(title);
     const variantQueries: Record<string, string>[] = [];
     for (const artistVariant of artistNameVariants(artist)) {
@@ -3677,7 +4510,7 @@ async function loadLyrics(
     }
     await runStage(variantQueries.slice(0, 8));
   }
-  if (!bestRef.current) {
+  if (!bestRef.current || needsCloserDuration()) {
     const titleVariants = titleNameVariants(title);
     await runStage([
       ...titleVariants.slice(0, 3).map((variant) => ({
@@ -3700,11 +4533,27 @@ async function loadLyrics(
   };
   // 제목만 같고 가수가 전혀 다른 곡의 가사를 보여주지 않는다.
   // 못 찾은 결과는 캐시하지 않아 다음 클릭에서 다시 찾는다.
+  // 길이 다른 버전 캐시를 폴백으로 들고 있으면, 재검색이
+  // 실패해도 가사 자체는 잃지 않는다.
   if (!bestRef.current) {
+    if (fallback) {
+      if (durationSec !== null) {
+        lyricsDurationAttempts.set(cacheKey, {
+          durationSec,
+          at: Date.now(),
+        });
+      }
+      lyricsCache.set(cacheKey, fallback);
+      return fallback;
+    }
     return empty;
   }
   const track = bestRef.current.track;
   if (track.instrumental && !track.plainLyrics && !track.syncedLyrics) {
+    if (fallback?.found) {
+      lyricsCache.set(cacheKey, fallback);
+      return fallback;
+    }
     const result = { ...empty, instrumental: true };
     await saveCache(result);
     return result;
@@ -3722,6 +4571,10 @@ async function loadLyrics(
   while (lines.length > 0 && lines[lines.length - 1]?.text === "") lines.pop();
   lines = lines.slice(0, 300);
   if (lines.every((line) => line.text === "")) {
+    if (fallback?.found) {
+      lyricsCache.set(cacheKey, fallback);
+      return fallback;
+    }
     await saveCache(empty);
     return empty;
   }
@@ -3759,6 +4612,28 @@ async function loadLyrics(
     instrumental: false,
     error: null,
   };
+  // 재검색 후보가 기존 폴백보다 길이가 더 멀면 폴백을 유지한다.
+  // 더 가깝거나 길이가 맞으면 새 후보로 캐시를 덮는다(밤편지
+  // 283초 캐시 → 253초 정식 버전).
+  if (
+    fallback?.found &&
+    durationSec !== null &&
+    fallback.sourceDurationSec !== null &&
+    result.sourceDurationSec !== null &&
+    Math.abs(fallback.sourceDurationSec - durationSec) <
+      Math.abs(result.sourceDurationSec - durationSec)
+  ) {
+    lyricsDurationAttempts.set(cacheKey, { durationSec, at: Date.now() });
+    lyricsCache.set(cacheKey, fallback);
+    return fallback;
+  }
+  if (durationSec !== null && !result.needsTranslation) {
+    if (durationMismatch(result.sourceDurationSec)) {
+      lyricsDurationAttempts.set(cacheKey, { durationSec, at: Date.now() });
+    } else {
+      lyricsDurationAttempts.delete(cacheKey);
+    }
+  }
   if (lyricsCache.size >= 50) {
     const first = lyricsCache.keys().next().value;
     if (first) lyricsCache.delete(first);
@@ -4149,22 +5024,29 @@ export const Actions = {
       const latestChatAt = latestChat?.createdAt.getTime() ?? 0;
       let prepared: PreparedSegment | null = null;
       if (cacheKey) {
-        const cached = preparedSegmentCache.get(cacheKey);
-        if (cached && Date.now() - cached.at < PREPARED_SEGMENT_TTL_MS) {
-          const seg = cached.prepared.segment;
-          const avoidEntries = (args.avoidSongs ?? []).map(parseSongLabel);
-          const recentPlayed = await loadRecentPlayed(ctx);
-          // 신청곡 구간은 최근 목록에 있어도 접수 약속이 우선이라
-          // 낡은 준비분으로 버리지 않는다. 단, 준비분이 접수곡이
-          // 아니면(접수 전 생성 잔재) 버리고 다시 만든다.
+        const avoidEntries = (args.avoidSongs ?? []).map(parseSongLabel);
+        const recentPlayed = await loadRecentPlayed(ctx);
+        // 준비분이 지금도 쓸 수 있는지 본다. 신청곡 구간은 최근
+        // 목록에 있어도 접수 약속이 우선이라 낡은 준비분으로
+        // 버리지 않는다. 단, 준비분이 접수곡이 아니면(접수 전
+        // 생성 잔재) 버리고 다시 만든다.
+        const isStale = (
+          seg: z.infer<typeof segmentSchema>,
+          contextAt: number,
+        ): boolean => {
           const isPendingSong =
             !!pendingRequest &&
             isSameSong(
               { title: seg.songTitle, artist: seg.songArtist },
               { title: pendingRequest.title, artist: pendingRequest.artist },
             );
-          const stale =
-            latestChatAt > cached.contextAt ||
+          const externalStale =
+            !!seg.segmentType &&
+            EXTERNAL_TYPES.includes(seg.segmentType) &&
+            Date.now() - contextAt > 3 * 60 * 60_000;
+          return (
+            externalStale ||
+            latestChatAt > contextAt ||
             (pendingRequest
               ? !isPendingSong
               : !!findDuplicateSong(
@@ -4174,9 +5056,32 @@ export const Actions = {
                 !!findDuplicateSong(
                   { title: seg.songTitle, artist: seg.songArtist },
                   recentPlayed,
-                ));
-          if (stale) {
+                ))
+          );
+        };
+        // 이미 재생돼 기록에 오른 구간은 다시 쓰지 않는다. 보관
+        // 저장이 재생 확정(revealSegment)보다 늦게 도착한 경우의
+        // 안전장치다.
+        const alreadyRecorded = async (
+          segmentKey: string,
+        ): Promise<boolean> => {
+          if (!segmentKey) return false;
+          const [row] = await db
+            .select({ id: schema.messages.id })
+            .from(schema.messages)
+            .where(eq(schema.messages.segmentKey, segmentKey))
+            .catch(() => []);
+          return !!row;
+        };
+        const cached = preparedSegmentCache.get(cacheKey);
+        if (cached && Date.now() - cached.at < PREPARED_SEGMENT_TTL_MS) {
+          const seg = cached.prepared.segment;
+          if (
+            isStale(seg, cached.contextAt) ||
+            (await alreadyRecorded(seg.segmentKey))
+          ) {
             preparedSegmentCache.delete(cacheKey);
+            await deletePreparedSegmentRow(ctx, args.instanceId);
           } else {
             const refreshed = await refreshSegmentUrls(ctx, seg);
             prepared = {
@@ -4186,6 +5091,67 @@ export const Actions = {
           }
         } else if (cached) {
           preparedSegmentCache.delete(cacheKey);
+        }
+        if (!prepared) {
+          // 메모리 캐시가 비었거나 만료됐어도 DB 보관분이 있으면
+          // 쓴다. 방송 종료 뒤 한참 지나 다시 시작하거나 앱을
+          // 다시 열어도, 주제·장르·목소리·멘트 길이가 그대로면
+          // 준비된 멘트·곡을 새로 만들지 않고 바로 이어 튼다.
+          const storedPrepared = await loadPreparedSegment(
+            ctx,
+            args.instanceId,
+          );
+          if (storedPrepared) {
+            const criteriaMatches =
+              storedPrepared.genre === args.genre &&
+              (storedPrepared.voice ?? undefined) === args.voice &&
+              storedPrepared.mentLength === args.mentLength &&
+              (storedPrepared.topic ?? null) === (topic ?? null) &&
+              (storedPrepared.pendingRequestId ?? null) ===
+                (pendingRequest?.id ?? null);
+            if (
+              !criteriaMatches ||
+              isStale(storedPrepared.segment, storedPrepared.contextAt) ||
+              (await alreadyRecorded(storedPrepared.segment.segmentKey))
+            ) {
+              await deletePreparedSegmentRow(ctx, args.instanceId);
+            } else {
+              const refreshed = await refreshSegmentUrls(
+                ctx,
+                storedPrepared.segment,
+              );
+              const seg = refreshed ?? storedPrepared.segment;
+              let downloadPromise: Promise<SongDownload> =
+                Promise.resolve(null);
+              if (seg.songAudioBlobKey && seg.songAudioUrl) {
+                downloadPromise = Promise.resolve({
+                  videoId: seg.videoId ?? "",
+                  videoTitle: seg.videoTitle ?? "",
+                  blobKey: seg.songAudioBlobKey,
+                  url: seg.songAudioUrl,
+                });
+              } else if (seg.videoId) {
+                const videoId = seg.videoId;
+                downloadPromise = downloadSongAudio(ctx, videoId).then(
+                  (got) =>
+                    got
+                      ? {
+                          videoId,
+                          videoTitle: seg.videoTitle ?? "",
+                          blobKey: got.blobKey,
+                          url: got.url,
+                        }
+                      : null,
+                );
+              }
+              prepared = { segment: seg, downloadPromise };
+              preparedSegmentCache.set(cacheKey, {
+                prepared,
+                at: Date.now(),
+                contextAt: storedPrepared.contextAt,
+              });
+            }
+          }
         }
       }
       if (!prepared) {
@@ -4218,13 +5184,29 @@ export const Actions = {
             void generation
               .then((done) => {
                 // 더 새 생성이 이미 시작됐으면 옛 완성분이 캐시를
-                // 덮지 않게 한다.
+                // 덮지 않게 한다. 기준이 바뀌어 무효화된 생성도
+                // 여기서 걸러져 보관되지 않는다.
                 if (segmentGenerationInFlight.get(cacheKey) === entry) {
                   preparedSegmentCache.set(cacheKey, {
                     prepared: done,
                     at: Date.now(),
                     contextAt,
                   });
+                  // DB에도 보관해 방송 종료·앱 재시작 뒤에도 설정이
+                  // 그대로면 이 멘트·곡을 바로 재사용한다.
+                  void savePreparedSegment(
+                    ctx,
+                    args.instanceId,
+                    done.segment,
+                    {
+                      genre: args.genre,
+                      voice: args.voice,
+                      mentLength: args.mentLength,
+                      topic,
+                      pendingRequestId: pendingRequest?.id ?? null,
+                    },
+                    contextAt,
+                  );
                 }
               })
               .catch(() => undefined)
@@ -4243,7 +5225,7 @@ export const Actions = {
         void downloadPromise.catch(() => undefined);
         return { status: "ready" as const, segment, message: null };
       }
-      forgetPreparedSegment(segment.segmentKey);
+      await forgetPreparedSegmentDurable(ctx, segment.segmentKey);
       const message = await insertDj(ctx, segment, args.instanceId);
       if (!segment.songAudioBlobKey) {
         attachSongAudioLater(ctx, message.id, downloadPromise);
@@ -4266,9 +5248,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const segment = args.segment;
-      // 재생이 확정된 구간은 준비 캐시에서 지운다. 안 지우면
-      // 다음 재확인이 같은 멘트·곡을 다시 돌려줄 수 있다.
-      forgetPreparedSegment(segment.segmentKey);
+      // 재생이 확정된 구간은 준비 캐시와 DB 보관분에서 지운다.
+      // 안 지우면 다음 방송 시작이 같은 멘트·곡을 다시 돌려줄
+      // 수 있다.
+      await forgetPreparedSegmentDurable(ctx, segment.segmentKey);
       if (segment.segmentKey) {
         const db = ctx.db<typeof schema>();
         const [existing] = await db
@@ -4306,7 +5289,7 @@ export const Actions = {
 
   sendChat: defineAction({
     description:
-      "청취자 채팅을 PD가 읽고 분류해 채팅 피드에 답한다. 신청곡이면 접수해 다음 멘트 구간에 이어 틀고, 주제 방향이면 주제를 고정해 다음 멘트부터 반영하며, 일반 대화면 곡을 바꾸지 않고 내용에 답한다. 지금 재생 중인 곡·멘트는 끊지 않는다.",
+      "청취자 채팅을 PD가 읽고 의도를 분류해 채팅 피드에 답한다. 퀴즈 답 시도와 신청곡·주제·분위기 지시를 구분하며, 방송 중이면 현재 곡을 끊지 않고 다음 멘트부터 반영하고, 대기 중 신청·주제 요청이면 autoStart로 방송까지 바로 시작하게 한다. 일반 대화·퀴즈 답만으로는 방송을 시작하지 않는다.",
     request: z.object({
       instanceId: z.string().min(1).max(80),
       label: z.string().min(1).max(30),
@@ -4338,6 +5321,10 @@ export const Actions = {
         .object({ title: z.string(), artist: z.string() })
         .nullable(),
       topic: z.string().nullable(),
+      // 대기 중 신청곡·주제·분위기 요청이라 클라이언트가 방송까지
+      // 바로 시작해야 하면 true. 일반 대화·퀴즈 답·주제 해제만으로는
+      // false다.
+      autoStart: z.boolean(),
     }),
     privileged: [voiceContracts.downloadSong],
     async handler(ctx, args) {
@@ -4372,18 +5359,18 @@ export const Actions = {
                 );
               return {
                 status: "already" as const,
-                kind:
-                  pdRow.segmentType === "pd-request"
-                    ? ("request" as const)
-                    : pdRow.segmentType?.startsWith("pd-topic")
-                      ? ("topic" as const)
-                      : ("chat" as const),
+                kind: pdRow.segmentType?.startsWith("pd-request")
+                  ? ("request" as const)
+                  : pdRow.segmentType?.startsWith("pd-topic")
+                    ? ("topic" as const)
+                    : ("chat" as const),
                 userMessage: await toMessage(ctx, existingUser),
                 pdMessage: await toMessage(ctx, pdRow),
                 queuedSong: queued
                   ? { title: queued.title, artist: queued.artist }
                   : null,
                 topic: args.topic ?? (await loadCriteria(ctx)).topic,
+                autoStart: pdRow.segmentType?.endsWith("-start") ?? false,
               };
             }
           }
@@ -4477,14 +5464,44 @@ export const Actions = {
           const lastMentText = mentContext[mentContext.length - 1]?.text ?? "";
           // PD 분류·답장. DJ 멘트 음성 합성이나 곡 다운로드까지
           // 기다리지 않으므로 답장이 채팅 피드에 바로 오른다.
-          let reply = await ctx.inference.complete(
-            [
+          // quizAnswerAttempt를 kind보다 먼저 판단하게 해, 퀴즈가
+          // 열려 있다는 이유만으로 신청·주제 지시를 오답으로
+          // 채점하지 않게 한다(v55).
+          const pdSchema = z.object({
+            quizAnswerAttempt: z
+              .boolean()
+              .describe(
+                "직전 퀴즈·질문에 대한 답 시도이면 true. 신청곡·주제·분위기 지시, 정정 발언, 일반 대화이면 false",
+              ),
+            kind: z
+              .enum(["request", "topic", "chat"])
+              .describe(
+                "request=신청곡 접수, topic=주제 고정/해제, chat=퀴즈 답·일반 대화 응답",
+              ),
+            reply: z.string().describe("PD 채팅 답장, 1~3문장"),
+            songTitle: z
+              .string()
+              .describe("접수할 신청곡 제목(원표기), 없으면 빈 문자열"),
+            songArtist: z
+              .string()
+              .describe("접수할 신청곡 가수(원표기), 없으면 빈 문자열"),
+            topicDirective: z
+              .string()
+              .describe("고정할 방송 주제 한 구, 없으면 빈 문자열"),
+            clearTopic: z
+              .boolean()
+              .describe("방송 주제를 해제하라는 뜻이면 true"),
+            tasteNote: z
+              .string()
+              .describe("새로 알게 된 청취자 취향 한 줄, 없으면 빈 문자열"),
+          });
+          const pdContext = [
               `시간대 코너: 「${corner.label}」 (시각 자체는 말하지 않는다)`,
               args.broadcasting
                 ? args.currentSongTitle
                   ? `방송 상태: 재생 중. 지금 곡은 ${args.currentSongArtist ?? ""} - ${args.currentSongTitle}. 이 곡은 끊지 않는다.`
                   : "방송 상태: 재생 중(DJ 멘트 중이거나 곡 전환 중). 지금 흐름은 끊지 않는다."
-                : "방송 상태: 멈춰 있음. 신청곡·주제는 방송을 시작하면 첫 멘트부터 반영된다.",
+                : "방송 상태: 대기 중(멈춰 있음). 신청곡·주제·분위기처럼 틀어달라는 요청이면 바로 방송을 시작해 첫 멘트부터 반영한다. 일반 대화·퀴즈 답만으로는 방송을 시작하지 않는다.",
               rc.topic
                 ? `현재 방송 주제(고정 중): "${rc.topic}"`
                 : "현재 방송 주제: 없음.",
@@ -4508,53 +5525,157 @@ export const Actions = {
                 : "",
               `금지어(절대 쓰지 마라): ${BANNED_WORDS.join(", ")}`,
               `청취자가 방금 보낸 메시지: "${args.text}"`,
-              "분류 순서: 먼저 직전 멘트가 청취자에게 퀴즈·질문을 던졌는지 보고, 방금 메시지가 그 답인지 판단해라. 답이면 kind=chat으로 정답/오답·내용 반응만 하고 신청곡·주제로 만들지 마라. 단 방금 메시지에 명시적 신청('틀어줘', '신청', '다음 곡')이나 주제 지시('~로 쭉', '~ 분위기로')가 있으면 그 의도를 우선해라.",
-              "위 글을 읽고 생각해서 kind를 가르고, PD로서 채팅 답장(reply)을 써라.",
-              "청취자 글에서 앞으로 선곡에 쓸 취향(좋아하는 가수·장르·분위기, 싫어하는 것, 자주 듣는 상황)이 드러나면 tasteNote에 한 줄로 적어라. 없으면 빈 문자열. 이미 취향 메모리에 있는 내용이면 빈 문자열. 주제는 tasteNote에 중복해서 적지 마라.",
             ]
               .filter(Boolean)
-              .join("\n\n"),
-            {
+              .join("\n\n");
+          const classifyPd = (instruction: string) =>
+            ctx.inference.complete(`${pdContext}\n\n${instruction}`, {
               system: PD_PERSONA,
-              schema: z.object({
-                kind: z
-                  .enum(["request", "topic", "chat"])
-                  .describe(
-                    "request=신청곡 접수, topic=주제 고정/해제, chat=일반 대화 응답",
-                  ),
-                reply: z.string().describe("PD 채팅 답장, 1~3문장"),
-                songTitle: z
-                  .string()
-                  .describe("접수할 신청곡 제목(원표기), 없으면 빈 문자열"),
-                songArtist: z
-                  .string()
-                  .describe("접수할 신청곡 가수(원표기), 없으면 빈 문자열"),
-                topicDirective: z
-                  .string()
-                  .describe("고정할 방송 주제 한 구, 없으면 빈 문자열"),
-                clearTopic: z
-                  .boolean()
-                  .describe("방송 주제를 해제하라는 뜻이면 true"),
-                tasteNote: z
-                  .string()
-                  .describe("새로 알게 된 청취자 취향 한 줄, 없으면 빈 문자열"),
-              }),
+              schema: pdSchema,
               timeout_secs: 40,
-            },
+            });
+          let reply = await classifyPd(
+            [
+              "분류 순서: ① 방금 메시지의 행위(틀어달라는 지시·주제 방향·퀴즈 답 시도·정정·질문·감상)를 먼저 정해라. ② 직전 멘트에 퀴즈·질문이 있으면 메시지가 그 질문 형식에 맞는 답 시도인지 대조해 quizAnswerAttempt를 정해라. 퀴즈가 열려 있다는 것만으로 짧은 말을 답으로 몰지 마라. 순위 퀴즈 뒤의 '조용한 팝송'은 오답이 아니라 주제 지시다.",
+              "위 글을 읽고 생각해서 kind를 가르고, PD로서 채팅 답장(reply)을 써라. 접수·고정·방송 시작을 약속하려면 해당 필드를 실제로 채워라.",
+              "청취자 글에서 앞으로 선곡에 쓸 취향(좋아하는 가수·장르·분위기, 싫어하는 것, 자주 듣는 상황)이 드러나면 tasteNote에 한 줄로 적어라. 없으면 빈 문자열. 이미 취향 메모리에 있는 내용이면 빈 문자열. 주제는 tasteNote에 중복해서 적지 마라.",
+            ].join("\n\n"),
           );
 
-          // 퀴즈 가드: 직전 멘트가 퀴즈를 냈고 방금 글에 명시적
-          // 신청·주제 표현이 없는데도 신청곡/주제로 분류했으면,
-          // 퀴즈 답 반응으로 다시 써서 바로잡는다. 단어 하나짜리
-          // 정답("유니버스")을 곡 제목으로 오인하는 경우를 막는다.
+          // 의도 가드(v55): 양방향 오인을 모두 막는다.
+          // ① 퀴즈 답("유니버스")을 신청곡으로 오인하는 경우
+          // ② 방향 지시("조용한 팝송")를 퀴즈 오답으로 채점하는 경우
+          // ③ 정정 발언을 사과만으로 흘리는 경우
           const mentAskedQuiz =
             /퀴즈|빈칸|정답|맞혀\s*보|맞춰\s*보|채팅에\s*남겨|답을\s*남겨/.test(
               lastMentText,
             );
+          const direction = musicDirectionOf(args.text);
+          const correction = isCorrectionIntent(args.text);
+          const previousUserText =
+            [...history].reverse().find((t) => t.role === "user")?.text ?? "";
+          const previousDirection = previousUserText
+            ? musicDirectionOf(previousUserText)
+            : null;
           const explicitIntent =
-            /틀어|신청|다음\s*곡|으로\s*쭉|분위기로|주제|해제|풀어줘|계속\s*틀/.test(
+            /틀어|신청|다음\s*곡|들려줘|재생해|골라줘|바꿔줘|으로\s*쭉|분위기로|주제|해제|풀어줘|계속\s*틀|히스토리|역사|전곡|위주로|테마로|비슷한\s*거|다른\s*거/.test(
               args.text,
+            ) ||
+            !!direction ||
+            correction;
+          const replyGrades =
+            /정답은\s*아니|정답이\s*아니|오답|아쉽지만[^.。]*정답/.test(
+              reply.reply,
             );
+          const quizMeta = /모르겠|힌트|정답\s*알려|답\s*알려/.test(args.text);
+          let directionHandled = false;
+
+          // 방향 명사구는 모델이 채점했거나 주제를 비웠으면 서버가
+          // 주제로 확정한다. 장르 자체를 묻는 퀴즈 답일 수 있으면
+          // 모델 판정을 존중한다. 한 곡만 원하는 경우는 제외한다.
+          const applyDirection = (
+            dir: MusicDirection,
+            isCorrection: boolean,
+          ) => {
+            const firstSong =
+              reply.kind !== "chat" &&
+              reply.songTitle.trim() &&
+              reply.songArtist.trim()
+                ? {
+                    title: reply.songTitle.trim(),
+                    artist: reply.songArtist.trim(),
+                  }
+                : null;
+            reply = {
+              ...reply,
+              quizAnswerAttempt: false,
+              kind: "topic",
+              reply: directionReply(
+                dir.topic,
+                args.broadcasting,
+                firstSong,
+                isCorrection,
+              ),
+              songTitle: firstSong?.title ?? "",
+              songArtist: firstSong?.artist ?? "",
+              topicDirective: dir.topic,
+              clearTopic: false,
+            };
+            directionHandled = true;
+          };
+          if (
+            direction &&
+            !direction.oneSong &&
+            !quizAsksGenre(lastMentText) &&
+            (reply.kind === "chat" ||
+              reply.quizAnswerAttempt ||
+              replyGrades ||
+              !reply.topicDirective.trim())
+          ) {
+            applyDirection(direction, false);
+          } else if (
+            correction &&
+            previousDirection &&
+            !previousDirection.oneSong &&
+            reply.kind === "chat"
+          ) {
+            applyDirection(previousDirection, true);
+          }
+
+          // 채점 답장이 나왔는데 답 시도가 아니거나 명시적 지시가
+          // 있으면 처음부터 다시 분류한다. 정정 발언을 사과만으로
+          // 끝낸 경우도 직전 의도를 실제로 실행하게 다시 분류한다.
+          if (
+            !directionHandled &&
+            reply.kind === "chat" &&
+            !quizMeta &&
+            ((replyGrades && (explicitIntent || !reply.quizAnswerAttempt)) ||
+              (correction && previousUserText))
+          ) {
+            try {
+              const redo = await classifyPd(
+                [
+                  "방금 분류가 퀴즈 채점으로 기울었거나 정정 발언을 실행으로 옮기지 못했을 수 있다. 처음부터 다시 판단해라.",
+                  "메시지가 직전 퀴즈의 답 시도가 아니면 정답/오답 채점과 정답 공개를 하지 말고, 신청곡·주제·분위기 지시나 일반 대화로 처리해라. 정정 발언이면 최근 채팅의 직전 청취자 의도를 실제로 접수·고정해라.",
+                  "메시지가 정말로 퀴즈 답 시도이면 quizAnswerAttempt=true, kind=chat으로 채점해라.",
+                ].join("\n"),
+              );
+              const redoGrades =
+                /정답은\s*아니|정답이\s*아니|오답|아쉽지만[^.。]*정답/.test(
+                  redo.reply,
+                );
+              if (!(redo.kind === "chat" && redoGrades && !redo.quizAnswerAttempt)) {
+                reply = redo;
+              } else if (explicitIntent) {
+                reply = {
+                  ...reply,
+                  quizAnswerAttempt: false,
+                  reply:
+                    "퀴즈 답으로 받지 않을게요. 틀어드릴 곡이나 방향을 한 번 더 말씀해 주세요.",
+                  songTitle: "",
+                  songArtist: "",
+                  topicDirective: "",
+                  clearTopic: false,
+                };
+              }
+            } catch {
+              if (replyGrades && explicitIntent) {
+                reply = {
+                  ...reply,
+                  quizAnswerAttempt: false,
+                  reply:
+                    "퀴즈 답으로 받지 않을게요. 틀어드릴 곡이나 방향을 한 번 더 말씀해 주세요.",
+                  songTitle: "",
+                  songArtist: "",
+                  topicDirective: "",
+                  clearTopic: false,
+                };
+              }
+            }
+          }
+
+          // 퀴즈 답을 신청곡/주제로 오인한 경우의 기존 가드.
+          // 명시적 지시·방향·정정이 있으면 적용하지 않는다.
           if (mentAskedQuiz && !explicitIntent && reply.kind !== "chat") {
             let corrected =
               "퀴즈 답으로 받았어요. 방금 멘트에서 낸 문제의 답으로 확인할게요.";
@@ -4579,6 +5700,7 @@ export const Actions = {
             }
             reply = {
               ...reply,
+              quizAnswerAttempt: true,
               kind: "chat",
               reply: corrected,
               songTitle: "",
@@ -4588,18 +5710,62 @@ export const Actions = {
             };
           }
 
+          // 약속-행동 일치: 퀴즈 답·일반 대화에 섞인 주제/곡 필드는
+          // 부작용을 만들지 않게 비우고, 주제·신청인데 실행 필드가
+          // 비었으면 약속하지 말고 되묻는 chat으로 돌린다.
+          if (reply.kind === "chat" && reply.quizAnswerAttempt) {
+            reply = {
+              ...reply,
+              songTitle: "",
+              songArtist: "",
+              topicDirective: "",
+              clearTopic: false,
+            };
+          } else if (
+            reply.kind === "chat" &&
+            (reply.topicDirective.trim() || reply.clearTopic)
+          ) {
+            reply = { ...reply, kind: "topic" };
+          }
+          let directive = reply.topicDirective.trim().slice(0, 120);
+          if (reply.kind === "topic" && !directive && !reply.clearTopic) {
+            const fallback = deriveTopicFallback(args.text, reply.reply);
+            if (fallback) {
+              directive = fallback;
+              reply = { ...reply, topicDirective: fallback };
+            } else {
+              reply = {
+                ...reply,
+                kind: "chat",
+                reply: "어떤 방향으로 틀어드릴까요? 분위기나 가수를 말씀해 주세요.",
+                songTitle: "",
+                songArtist: "",
+                clearTopic: false,
+              };
+            }
+          }
+          if (
+            reply.kind === "request" &&
+            (!reply.songTitle.trim() || !reply.songArtist.trim()) &&
+            !directive
+          ) {
+            reply = {
+              ...reply,
+              kind: "chat",
+              reply: "어느 곡으로 접수할까요? 가수나 곡 제목을 말씀해 주세요.",
+              songTitle: "",
+              songArtist: "",
+              clearTopic: false,
+            };
+          }
+
           // 주제 적용: 새로 잡으면 교체, 해제하면 비운다. 이후 모든
-          // 구간(프리페치 포함)이 이 주제를 최우선으로 따른다. 모델이
-          // 지시를 비워도 명백한 방향 요청은 서버가 주제로 확정한다.
+          // 구간(프리페치 포함)이 이 주제를 최우선으로 따른다.
           let topic = rc.topic;
-          const directive = reply.topicDirective.trim().slice(0, 120);
           if (directive) {
             topic = directive;
           } else if (reply.clearTopic) {
             topic = null;
-          } else if (reply.kind === "topic") {
-            const fallback = deriveTopicFallback(args.text, reply.reply);
-            if (fallback) topic = fallback;
           }
           await saveCriteria(ctx, {
             genre: args.genre,
@@ -4657,18 +5823,37 @@ export const Actions = {
                 void downloadFirstCandidate(ctx, videos).catch(
                   () => undefined,
                 );
+              } else if (!args.broadcasting && !directive) {
+                // 대기 중 신청곡을 못 찾았으면 방송 시작 약속을
+                // 남기지 않는다. 다른 곡을 받아야 시작한다.
+                replyText = `공식 음원을 찾지 못해서 ${artist} - ${title} 곡은 접수하지 못했어요. 다른 곡으로 말씀해 주세요.`;
               } else {
                 replyText = `${replyText} 다만 공식 음원을 찾지 못해서 이 곡은 접수하지 못했어요. 다른 곡으로 말씀해 주세요.`;
               }
             }
           }
 
+          // 대기 중 틀어달라는 요청은 요청 반영+방송 시작을 한 번에
+          // 한다. 실제로 접수된 곡이나 고정된 주제가 있을 때만
+          // autoStart다. '아무거나 틀어'처럼 해제+재생 지시도 포함.
+          // 일반 대화·퀴즈 답·주제 해제만으로는 시작하지 않는다.
+          const clearAndPlay =
+            reply.clearTopic && /틀어|재생|들려|플레이/.test(args.text);
+          const autoStart =
+            !args.broadcasting &&
+            (!!queuedSong || !!directive || clearAndPlay);
           const segmentType = queuedSong
-            ? "pd-request"
+            ? autoStart
+              ? "pd-request-start"
+              : "pd-request"
             : reply.clearTopic
-              ? "pd-topic-clear"
+              ? autoStart
+                ? "pd-topic-clear-start"
+                : "pd-topic-clear"
               : reply.kind === "topic" || directive
-                ? "pd-topic"
+                ? autoStart
+                  ? "pd-topic-start"
+                  : "pd-topic"
                 : "pd-chat";
           const [pdRow] = await db
             .insert(schema.messages)
@@ -4696,6 +5881,7 @@ export const Actions = {
             pdMessage: await toMessage(ctx, pdRow),
             queuedSong,
             topic,
+            autoStart,
           };
         })();
       } catch (err) {
@@ -4750,7 +5936,8 @@ export const Actions = {
   }),
 
   toggleSaveSong: defineAction({
-    description: "곡을 저장 목록에 넣거나 뺀다.",
+    description:
+      "곡을 저장 목록에 넣거나 뺀다. 같은 곡의 다른 공식 음원(videoId만 다름)도 저장된 곡으로 판정해 중복 저장하지 않고, 저장됨 상태에서 다시 누르면 같은 곡 행을 모두 뺀다.",
     request: z.object({
       title: z.string().trim().min(1).max(200),
       artist: z.string().trim().max(200),
@@ -4759,14 +5946,14 @@ export const Actions = {
     response: z.object({ saved: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select()
-        .from(schema.savedSongs)
-        .where(eq(schema.savedSongs.videoId, args.videoId));
+      const all = await db.select().from(schema.savedSongs);
+      const existing = all.filter((row) => isSameSavedSong(args, row));
       if (existing.length > 0) {
-        await db
-          .delete(schema.savedSongs)
-          .where(eq(schema.savedSongs.videoId, args.videoId));
+        for (const row of existing) {
+          await db
+            .delete(schema.savedSongs)
+            .where(eq(schema.savedSongs.id, row.id));
+        }
         ctx.invalidateQueries();
         return { saved: false };
       }
@@ -4833,6 +6020,8 @@ export const Actions = {
       await db.delete(schema.chatRequests);
       // 기록을 지우면 PD 접수 신청곡 대기열도 함께 비운다.
       await db.delete(schema.pendingRequests);
+      // 옛 맥락으로 준비해 둔 다음 멘트·곡도 함께 폐기한다.
+      await invalidatePreparedSegments(ctx);
       ctx.invalidateQueries();
       return { ok: true };
     },

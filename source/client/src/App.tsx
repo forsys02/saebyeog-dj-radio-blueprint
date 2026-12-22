@@ -70,6 +70,34 @@ const MENT_LENGTHS = [
 ] as const;
 type MentLength = (typeof MENT_LENGTHS)[number]["id"];
 
+// 미리 준비해 둔 다음 멘트+곡과, 준비할 때의 선곡 기준. 방송을
+// 종료해도 준비분은 버리지 않고 들고 있다가, 다음 방송 시작 때
+// 주제·장르(팝송 등)·목소리·멘트 길이가 전부 그대로일 때만
+// 새로 만들지 않고 바로 이어 튼다. 하나라도 바뀌면 폐기한다.
+interface PreparedCriteria {
+  topic: string | null;
+  genre: Genre;
+  voiceChoice: VoiceChoice;
+  mentLength: MentLength;
+}
+interface PreparedEntry {
+  segment: Segment;
+  criteria: PreparedCriteria;
+  // 준비한 시각. 날씨·뉴스·화제 멘트는 3시간 지나면 낡아 버린다.
+  preparedAt: number;
+}
+function samePreparedCriteria(
+  a: PreparedCriteria,
+  b: PreparedCriteria,
+): boolean {
+  return (
+    a.topic === b.topic &&
+    a.genre === b.genre &&
+    a.voiceChoice === b.voiceChoice &&
+    a.mentLength === b.mentLength
+  );
+}
+
 // 화면 구성 두 가지. studio: 넓은 화면에서 왼쪽 플레이어·오른쪽 멘트
 // 피드의 2단 스튜디오. mobile: PC에서도 휴대폰 폭(430px)으로 가운데 고정.
 // 휴대폰에서는 둘 다 한 단으로 보인다.
@@ -95,6 +123,10 @@ const SEGMENT_LABELS: Record<string, string> = {
   daily: "일상에서 건지기",
   lyric: "가사 한 구절",
   listener: "청취자 취향",
+  weather: "날씨 코너",
+  news: "뉴스 한 줄",
+  issue: "오늘의 화제",
+  season: "날짜와 계절",
   corner: "시간대 코너",
   request: "신청곡",
   chat: "채팅 답장",
@@ -128,6 +160,7 @@ interface ResumeState {
 function localTimeLabel(): string {
   const now = new Date();
   return now.toLocaleString("ko-KR", {
+    year: "numeric",
     month: "long",
     day: "numeric",
     weekday: "long",
@@ -144,6 +177,84 @@ function fmt(sec: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+type LyricLineData = ApiResponse<typeof api, "getLyrics">["lines"][number];
+
+// 가사 출처 음원과 실제 재생 음원의 길이 차이 보정.
+// - 2초 이내: 그대로
+// - 10초 이내(v51): 끝 기준 역산. 각 줄 시각에 (실제 길이 -
+//   원본 길이)를 더해 곡 끝을 맞추고 줄 간격은 원본 그대로
+//   유지한다(비율로 늘이거나 줄이지 않음). 원본이 길면 그만큼
+//   앞당기고, 짧으면 그만큼 늦춘다. 0 아래·곡 끝 너머는 클램프.
+// - 10초 초과: 다른 버전일 가능성이 커서, 차이를 인트로/아웃트로
+//   길이에 비례해 나눠 첫 줄·마지막 줄을 앵커로 affine 보정한다.
+//   단순 비율만 쓰면 긴 인트로 버전의 첫 줄이 실제 보컬보다
+//   한참 늦게 켜져 흐르기가 멈춘 것처럼 보인다. 그래도 어긋날
+//   수 있어 패널에 작게 알린다(수동 ±0.5초 버튼은 되살리지 않음).
+// - 45초 초과 또는 비율 0.75~1.33 밖: 싱크를 믿을 수 없어
+//   색칠 없이 일반 가사로만 보여준다.
+function lyricTiming(
+  lines: LyricLineData[],
+  actualDur: number,
+  sourceDur: number | null,
+): {
+  map: (t: number) => number;
+  mismatchSec: number | null;
+  unreliable: boolean;
+  // 10초 이내 차이를 끝 기준 역산으로 맞춘 경우(안내 문구용).
+  endAligned: boolean;
+} {
+  const identity = (t: number) => t;
+  if (!(actualDur > 60) || !sourceDur || !(sourceDur > 60)) {
+    return { map: identity, mismatchSec: null, unreliable: false, endAligned: false };
+  }
+  const diff = sourceDur - actualDur;
+  const mismatchSec = Math.abs(diff);
+  if (mismatchSec <= 2) {
+    return { map: identity, mismatchSec, unreliable: false, endAligned: false };
+  }
+  const ratio = actualDur / sourceDur;
+  if (mismatchSec > 45 || ratio < 0.75 || ratio > 1.33) {
+    return { map: identity, mismatchSec, unreliable: true, endAligned: false };
+  }
+  if (mismatchSec <= 10) {
+    // 끝 기준 역산: 오프셋만 이동해 마지막 줄이 곡 끝에 맞고
+    // 줄 간격은 원본 그대로다. 첫 줄이 0 아래로 가면 0으로,
+    // 마지막 줄이 곡 끝을 넘으면 곡 끝으로 클램프한다.
+    const offset = actualDur - sourceDur;
+    return {
+      map: (t) => Math.min(actualDur, Math.max(0, t + offset)),
+      mismatchSec,
+      unreliable: false,
+      endAligned: true,
+    };
+  }
+  const timed = lines.filter(
+    (line): line is LyricLineData & { t: number } =>
+      line.t !== null && line.text !== "",
+  );
+  const first = timed[0]?.t;
+  const last = timed[timed.length - 1]?.t;
+  if (first === undefined || last === undefined || last <= first) {
+    return { map: (t) => t * ratio, mismatchSec, unreliable: false, endAligned: false };
+  }
+  const intro = Math.max(0, first);
+  const outro = Math.max(0, sourceDur - last);
+  const introShare = intro + outro > 0 ? intro / (intro + outro) : 0.5;
+  const mappedFirst = Math.max(0, first - diff * introShare);
+  const mappedOutro = Math.max(0, outro - diff * (1 - introShare));
+  const mappedLast = Math.max(mappedFirst, actualDur - mappedOutro);
+  const slope = (mappedLast - mappedFirst) / (last - first);
+  if (!(slope >= 0.8 && slope <= 1.25)) {
+    return { map: (t) => t * ratio, mismatchSec, unreliable: false, endAligned: false };
+  }
+  return {
+    map: (t) => Math.max(0, mappedFirst + (t - first) * slope),
+    mismatchSec,
+    unreliable: false,
+    endAligned: false,
+  };
+}
+
 // YouTube 임베드 API(postMessage 명령·상태 수신)는 origin 파라미터가
 // 부모 오리진과 맞아야 동작한다. 샌드박스 프레임에서는 origin이 "null"이라
 // 그대로 넣으면 오히려 API가 막히므로, 실제 http(s) 오리진일 때만 넣는다.
@@ -151,6 +262,46 @@ const EMBED_ORIGIN =
   typeof window !== "undefined" && window.location.origin.startsWith("http")
     ? window.location.origin
     : "";
+
+// 저장 판정용 곡 표기 정규화(서버 normalizeSongPart와 같은 규칙).
+// 같은 곡이라도 공식 음원·MV·Topic 등 videoId가 달라질 수 있어,
+// 저장 여부는 videoId만이 아니라 제목·가수로도 대조한다.
+function normalizeSongPart(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/\b(feat|ft|featuring)\b.*$/i, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function savedSongKey(artist: string, title: string): string {
+  return `${normalizeSongPart(artist)}|${normalizeSongPart(title)}`;
+}
+
+function isSameSavedSong(
+  a: { title: string; artist: string; videoId?: string | null },
+  b: { title: string; artist: string; videoId?: string | null },
+): boolean {
+  if (a.videoId && b.videoId && a.videoId === b.videoId) return true;
+  const titleA = normalizeSongPart(a.title);
+  const titleB = normalizeSongPart(b.title);
+  if (!titleA || !titleB) return false;
+  const artistA = normalizeSongPart(a.artist);
+  const artistB = normalizeSongPart(b.artist);
+  const artistCompatible =
+    !artistA ||
+    !artistB ||
+    artistA === artistB ||
+    artistA.includes(artistB) ||
+    artistB.includes(artistA);
+  if (!artistCompatible) return false;
+  if (titleA === titleB) return true;
+  return (
+    Math.min(titleA.length, titleB.length) >= 3 &&
+    (titleA.includes(titleB) || titleB.includes(titleA))
+  );
+}
 
 // YouTube 플레이어 상태 코드
 const YT_ENDED = 0;
@@ -179,7 +330,23 @@ export function App() {
     if (topic) localStorage.setItem("radio-topic", topic);
     else localStorage.removeItem("radio-topic");
   }, [topic]);
-  const savedIds = new Set(savedSongs.map((s) => s.videoId));
+  // 저장 직후 서버 재조회가 끝나기 전에도 버튼이 즉시 바뀌게
+  // 낙관적 상태를 들고 있는다. 재조회가 끝나면 걷어낸다.
+  const [savedOverrides, setSavedOverrides] = useState<
+    Record<string, boolean>
+  >({});
+  const isSavedSong = (song: {
+    title: string;
+    artist: string;
+    videoId?: string | null;
+  }): boolean => {
+    const key = savedSongKey(song.artist, song.title);
+    if (key in savedOverrides) return savedOverrides[key] ?? false;
+    if (song.videoId && `vid:${song.videoId}` in savedOverrides) {
+      return savedOverrides[`vid:${song.videoId}`] ?? false;
+    }
+    return savedSongs.some((s) => isSameSavedSong(song, s));
+  };
   const [showSaved, setShowSaved] = useState(false);
   // 목소리·방송 종류(장르)는 상단 버튼 하나로 합치고 팝업에서 고른다.
   // 모바일에서 칩 두 줄이 멘트 공간을 잡아먹던 문제 해결.
@@ -380,10 +547,35 @@ export function App() {
   // stop 순간의 현재 줄. stop 중에는 강조도 이 줄에 얼려 둬서
   // 스크롤뿐 아니라 강조 이동까지 멈춘 것으로 보이게 한다.
   const [lyricsFrozenIdx, setLyricsFrozenIdx] = useState(-1);
+  // v52 수동 싱크 오프셋(초). stop 상태에서 「여기부터흐르기」를
+  // 누르면 동결 줄이 그 순간의 현재 줄이 되도록 잡는다. 곡 키와
+  // 함께 들고 있어 같은 곡 재생 동안 패널을 닫았다 열어도
+  // 유지되고, 곡이 바뀌면 초기화된다. 「흐르기」 재개도 초기화.
+  const [lyricsManualOffset, setLyricsManualOffset] = useState<{
+    key: string;
+    sec: number;
+  } | null>(null);
   // 자동 스크롤 이펙트가 재렌더 타이밍과 무관하게 stop을 보게
   // 하는 동기 거울. 토글 순간 바로 갱신된다.
   const lyricsFlowStoppedRef = useRef(false);
-  const [embed, setEmbed] = useState<{ id: string; nonce: number; startSec: number } | null>(null);
+  // 패널을 새로 열거나 곡이 바뀐 첫 스크롤은 부드럽게 흘러가지
+  // 않고 현재 줄로 즉시 점프한다. 어느 곡까지 초기화했는지와
+  // 직전 활성 줄·stop 상태를 기억해 점프/부드러운 이동을 가른다.
+  const lyricsScrollInitKeyRef = useRef("");
+  const lyricsPrevActiveRef = useRef(-999);
+  const lyricsPrevFlowStoppedRef = useRef(false);
+  // 실제 길이와 10초 넘게 다른 가사를 이미 그 길이로 다시
+  // 찾아본 곡. 같은 길이로 열 때마다 재검색하지 않되, 길이가
+  // 달라지면(다른 음원) 다시 찾는다.
+  const lyricsDurationAttemptRef = useRef(new Map<string, number>());
+  // autoplay=false는 일시정지 중에 화면 보기로 바꿀 때 쓴다. 영상을
+  // 그 위치에 띄워만 두고, 재생 버튼을 눌러야 소리와 함께 움직인다.
+  const [embed, setEmbed] = useState<{
+    id: string;
+    nonce: number;
+    startSec: number;
+    autoplay?: boolean;
+  } | null>(null);
   const [progress, setProgress] = useState({ cur: 0, dur: 0 });
   const [chatText, setChatText] = useState("");
   // 모바일 키보드 높이. 인앱 WebView에서는 키보드가 올라와도
@@ -499,19 +691,17 @@ export function App() {
   const chatFocusedRef = useRef(false);
   const prevKeyboardInsetRef = useRef(0);
   // 다음 멘트 프리페치: 곡 재생 시작과 동시에 준비를 시작해, 곡이
-  // 끝나는 시점에 멘트가 바로 이어지게 한다. 준비한 시점의 주제를
-  // 함께 들고 있어, 주제가 바뀌면 옛 주제로 준비된 멘트·곡을
-  // 꺼내 쓰지 않고 폐기한다.
-  const prefetchedRef = useRef<{ segment: Segment; topic: string | null } | null>(
-    null,
-  );
+  // 끝나는 시점에 멘트가 바로 이어지게 한다. 준비한 시점의 선곡
+  // 기준(주제·장르·목소리·멘트 길이)을 함께 들고 있어, 기준이
+  // 바뀌면 옛 기준으로 준비된 멘트·곡을 꺼내 쓰지 않고 폐기한다.
+  // 방송 종료만으로는 버리지 않는다. 다음 방송 시작 때 기준이
+  // 그대로면 준비된 멘트·곡을 바로 이어 튼다(서버 DB 보관분도
+  // 같은 규칙이라 앱을 다시 열어도 이어진다).
+  const prefetchedRef = useRef<PreparedEntry | null>(null);
   // 채팅이 들어와 준비분을 새 맥락으로 다시 만드는 동안 남겨 두는
   // 옛 준비분. 재생성이 곡 종료 전에 끝나면 새 준비분이 이걸
   // 대체하고, 못 끝나면 곡 종료 전환을 늦추지 않게 이걸 쓴다.
-  const fallbackPrefetchRef = useRef<{
-    segment: Segment;
-    topic: string | null;
-  } | null>(null);
+  const fallbackPrefetchRef = useRef<PreparedEntry | null>(null);
   // PD 답장 대기 중에는 다음 멘트를 새로 준비하지 않는다. PD가
   // 신청곡을 접수하거나 주제를 고정하면 다음 멘트가 그 방향으로
   // 만들어져야 하는데, 답장 전에 준비를 시작하면 옛 방향 구간이
@@ -631,6 +821,11 @@ export function App() {
   const songVolumeRef = useRef(songVolume);
   songVolumeRef.current = songVolume;
   const mentElRef = useRef<HTMLAudioElement | null>(null);
+  // 멘트 재생 세대. stopMentAudio가 올리고, playMentAudio는 시작
+  // 시점 세대를 붙잡아 둔다. 음성을 받아 오는 동안 새 멘트/종료가
+  // 끼어들면 옛 세대의 늦은 콜백(버퍼 시작·요소 play 재시도)이
+  // 이전 멘트를 다시 틀지 못하게 막는 가드다.
+  const mentGenRef = useRef(0);
   const mentResolveRef = useRef<(() => void) | null>(null);
   // 멘트 재생 중 AudioContext가 멈췄는지 감시하는 인터벌.
   const mentWatchRef = useRef<number | null>(null);
@@ -1033,7 +1228,12 @@ export function App() {
       if (prefetchedRef.current || prefetchPromiseRef.current) return;
       if (!force && Date.now() - prefetchFailAtRef.current < 8000) return;
       const gen = prefetchGenRef.current;
-      const topicAtStart = liveRef.current.topic;
+      const criteriaAtStart: PreparedCriteria = {
+        topic: liveRef.current.topic,
+        genre: liveRef.current.genre,
+        voiceChoice: liveRef.current.voiceChoice,
+        mentLength: liveRef.current.mentLength,
+      };
       setNextMentState("준비 중");
       let promise!: Promise<Segment | null>;
       promise = (async (): Promise<Segment | null> => {
@@ -1048,19 +1248,34 @@ export function App() {
             hour: new Date().getHours(),
             prefetch: true,
             intent: "advance",
-            voice: serverVoice(),
-            genre: liveRef.current.genre,
-            mentLength: liveRef.current.mentLength,
-            topic: topicAtStart,
+            voice:
+              criteriaAtStart.voiceChoice === "off"
+                ? undefined
+                : criteriaAtStart.voiceChoice,
+            genre: criteriaAtStart.genre,
+            mentLength: criteriaAtStart.mentLength,
+            topic: criteriaAtStart.topic,
             avoidSongs: avoid,
           });
           const segment = result.segment;
-          if (gen !== prefetchGenRef.current || !broadcastingRef.current) {
+          // 설정 변경·채팅·직접 재생 등으로 버려진 준비만 거른다.
+          // 방송 종료만으로는 버리지 않는다. 종료 뒤에 완성돼도
+          // 준비분으로 들고 있다가 다음 방송 시작 때 기준이
+          // 그대로면 바로 이어 튼다.
+          if (gen !== prefetchGenRef.current) {
             return null;
           }
-          // 준비하는 동안 주제가 바뀌었으면 옛 주제로 만든
-          // 멘트·곡은 폐기한다. 안전망이 새 주제로 다시 준비한다.
-          if (topicAtStart !== liveRef.current.topic) {
+          // 준비하는 동안 주제·장르·목소리·멘트 길이가 바뀌었으면
+          // 옛 기준으로 만든 멘트·곡은 폐기한다. 안전망이 새
+          // 기준으로 다시 준비한다.
+          if (
+            !samePreparedCriteria(criteriaAtStart, {
+              topic: liveRef.current.topic,
+              genre: liveRef.current.genre,
+              voiceChoice: liveRef.current.voiceChoice,
+              mentLength: liveRef.current.mentLength,
+            })
+          ) {
             setNextMentState("");
             return null;
           }
@@ -1073,7 +1288,11 @@ export function App() {
             setNextMentState("");
             return null;
           }
-          prefetchedRef.current = { segment, topic: topicAtStart };
+          prefetchedRef.current = {
+            segment,
+            criteria: criteriaAtStart,
+            preparedAt: Date.now(),
+          };
           // 새 맥락 준비분이 완성됐으니 옛 폴백은 버린다.
           fallbackPrefetchRef.current = null;
           setNextMentState("준비 완료");
@@ -1099,7 +1318,7 @@ export function App() {
       })();
       prefetchPromiseRef.current = promise;
     },
-    [ensureCriteria, preloadMentAudio, prepareSongAudio, serverVoice],
+    [ensureCriteria, preloadMentAudio, prepareSongAudio],
   );
 
   // 페이지 열 때 전곡을 미리 호출해 둔다. 마지막 곡과 저장한 곡은
@@ -1238,16 +1457,22 @@ export function App() {
     [],
   );
 
-  // 오프닝 배경음 시작. 방송 시작 클릭(사용자 제스처) 안에서
-  // 불러야 AudioContext가 바로 열린다. 코드 진행(Cmaj9→Am9→
-  // Fmaj9→Gadd9)을 천천히 글라이드하는 패드 + 가끔 얹는 높은
-  // 음 하나로, 멘트 생성 공백을 빈소리 없이 메운다. 볼륨은 곡
-  // 볼륨 설정을 따라 낮게(기본 약 0.06) 유지한다. 반환값은
+  // 오프닝 배경음 시작(v57). 방송 시작 클릭(또는 대기 중 PD 요청
+  // 전송) 제스처 안에서 오디오를 깨워 두고, 멘트 생성 공백을
+  // 보통 라디오 방송 시작 전의 밝은 오프닝음으로 메운다: 장조
+  // 코드 진행(C→G→Am→F) 위를 맑은 아르페지오가 또르르 오르내리고
+  // 낮은 루트음이 받쳐 주는, 방송국 시그널 같은 결이다.
+  // v55~v56의 낮고 어두운 패드는 적응이 안 된다는 청취자 의견으로
+  // 교체했다. 밝되 시끄럽지 않게: 마스터는 v56(0.15)보다 살짝
+  // 낮은 0.11로 잡고(높은 음은 같은 크기라도 더 크게 들린다),
+  // 음 하나하나는 짧게 울리고 잦아드는 플럭이라 피크가 튀지 않으며,
+  // 5.2kHz 로우패스로 쏘는 고역을 눌러 둔다. 멘트/곡이 시작되면
+  // 기존 stopIntroPad 페이드아웃으로 부드럽게 접힌다. 반환값은
   // 패드 세대(0이면 시작 못 함).
   const startIntroPad = useCallback((): number => {
     stopIntroPad(0.15);
     const level =
-      0.06 * Math.min(1.15, Math.max(0, songVolumeRef.current / 0.65));
+      0.11 * Math.min(1.1, Math.max(0, songVolumeRef.current / 0.65));
     if (level <= 0.001) return 0;
     const ctx = ensureAudioCtx();
     if (!ctx) return 0;
@@ -1255,109 +1480,167 @@ export function App() {
     const gen = ++introPadGenRef.current;
     const now = ctx.currentTime;
     const master = ctx.createGain();
-    master.gain.setValueAtTime(0.0001, now);
-    master.gain.exponentialRampToValueAtTime(level, now + 1.4);
+    master.gain.setValueAtTime(0, now);
+    // 오프닝 시그널답게 빠르게 차오르되, 툭 튀지 않게 0.7초.
+    master.gain.linearRampToValueAtTime(level, now + 0.7);
     master.connect(ctx.destination);
     const filter = ctx.createBiquadFilter();
     filter.type = "lowpass";
-    filter.frequency.value = 950;
-    filter.Q.value = 0.4;
+    filter.frequency.value = 5200;
+    filter.Q.value = 0.3;
     filter.connect(master);
-    const nodes: OscillatorNode[] = [];
-    // 필터를 천천히 흔들어 패드가 정적인 웅웅거림이 되지 않게 한다.
-    const lfo = ctx.createOscillator();
-    lfo.frequency.value = 0.08;
-    const lfoGain = ctx.createGain();
-    lfoGain.gain.value = 220;
-    lfo.connect(lfoGain);
-    lfoGain.connect(filter.frequency);
-    lfo.start(now);
-    nodes.push(lfo);
-    const chords: { notes: number[]; sparkle: number }[] = [
-      { notes: [130.81, 196.0, 246.94, 329.63], sparkle: 659.25 },
-      { notes: [110.0, 164.81, 196.0, 246.94], sparkle: 493.88 },
-      { notes: [87.31, 130.81, 164.81, 220.0], sparkle: 440.0 },
-      { notes: [98.0, 146.83, 246.94, 293.66], sparkle: 587.33 },
-    ];
-    const voices: OscillatorNode[] = [];
-    for (const freq of chords[0]?.notes ?? []) {
-      const sine = ctx.createOscillator();
-      sine.type = "sine";
-      sine.frequency.value = freq;
-      const sineGain = ctx.createGain();
-      sineGain.gain.value = 0.22;
-      sine.connect(sineGain);
-      sineGain.connect(filter);
-      sine.start(now);
-      voices.push(sine);
-      nodes.push(sine);
-      // 살짝 디튠한 삼각파를 얹어 따뜻하게 만든다.
-      const tri = ctx.createOscillator();
-      tri.type = "triangle";
-      tri.frequency.value = freq;
-      tri.detune.value = 5;
-      const triGain = ctx.createGain();
-      triGain.gain.value = 0.05;
-      tri.connect(triGain);
-      triGain.connect(filter);
-      tri.start(now);
-      voices.push(tri);
-      nodes.push(tri);
-    }
-    const sparkle = (freq: number) => {
-      if (introPadRef.current?.gen !== gen) return;
-      const osc = ctx.createOscillator();
-      osc.type = "sine";
-      osc.frequency.value = freq;
-      const gain = ctx.createGain();
-      const t = ctx.currentTime;
-      gain.gain.setValueAtTime(0.0001, t);
-      gain.gain.exponentialRampToValueAtTime(0.22, t + 0.25);
-      gain.gain.exponentialRampToValueAtTime(0.0001, t + 2.8);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.onended = () => {
-        try {
-          gain.disconnect();
-        } catch {
-          /* 무시 */
+    // 옅은 홀 잔향. 직접음보다 훨씬 작게 섞어 공간감만 남긴다.
+    try {
+      const impulseSec = 1.9;
+      const impulse = ctx.createBuffer(
+        2,
+        Math.floor(ctx.sampleRate * impulseSec),
+        ctx.sampleRate,
+      );
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < data.length; i++) {
+          data[i] =
+            (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 2.8);
         }
-      };
-      osc.start(t);
-      osc.stop(t + 3);
-    };
-    let chordIdx = 0;
-    const timer = window.setInterval(() => {
-      if (introPadRef.current?.gen !== gen) return;
-      chordIdx = (chordIdx + 1) % chords.length;
-      const chord = chords[chordIdx];
-      if (!chord) return;
+      }
+      const convolver = ctx.createConvolver();
+      convolver.buffer = impulse;
+      const wet = ctx.createGain();
+      wet.gain.value = 0.13;
+      filter.connect(convolver);
+      convolver.connect(wet);
+      wet.connect(master);
+    } catch {
+      /* 잔향 없이 직접음만으로 간다 */
+    }
+    const nodes: OscillatorNode[] = [];
+    // 장조 진행. arp는 코드마다 여섯 음이 오르내리는 밝은 패턴,
+    // root는 아래에서 받치는 낮은 음, pad는 코드 시작에 옅게
+    // 깔리는 화음이다.
+    const chords: { root: number; arp: number[]; pad: number[] }[] = [
+      {
+        root: 130.81,
+        arp: [523.25, 659.25, 783.99, 1046.5, 783.99, 659.25],
+        pad: [261.63, 329.63, 392.0],
+      },
+      {
+        root: 98.0,
+        arp: [493.88, 587.33, 783.99, 987.77, 783.99, 587.33],
+        pad: [246.94, 293.66, 392.0],
+      },
+      {
+        root: 110.0,
+        arp: [523.25, 659.25, 880.0, 1046.5, 880.0, 659.25],
+        pad: [261.63, 329.63, 440.0],
+      },
+      {
+        root: 87.31,
+        arp: [523.25, 698.46, 880.0, 1046.5, 880.0, 698.46],
+        pad: [261.63, 349.23, 440.0],
+      },
+    ];
+    // 음 하나: 삼각파 본음 + 한 옥타브 위 사인파를 살짝 얹어
+    // 맑게 울리고 짧게 잦아드는 플럭. 어택은 부드럽게 둬
+    // 또각거리는 소리가 나지 않게 한다.
+    const pluck = (freq: number, velocity: number, pan: number) => {
       const t = ctx.currentTime;
-      chord.notes.forEach((freq, i) => {
-        for (const voice of [voices[i * 2], voices[i * 2 + 1]]) {
-          if (!voice) continue;
+      let destination: AudioNode = filter;
+      try {
+        const panner = ctx.createStereoPanner();
+        panner.pan.value = pan;
+        panner.connect(filter);
+        destination = panner;
+      } catch {
+        /* 가운데로 간다 */
+      }
+      const parts: { type: OscillatorType; freq: number; gain: number; decay: number }[] = [
+        { type: "triangle", freq, gain: velocity, decay: 1.15 },
+        { type: "sine", freq: freq * 2, gain: velocity * 0.32, decay: 0.6 },
+      ];
+      for (const part of parts) {
+        const osc = ctx.createOscillator();
+        osc.type = part.type;
+        osc.frequency.value = part.freq;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(part.gain, t + 0.025);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + part.decay);
+        osc.connect(gain);
+        gain.connect(destination);
+        osc.onended = () => {
           try {
-            voice.frequency.cancelScheduledValues(t);
-            voice.frequency.setValueAtTime(voice.frequency.value, t);
-            voice.frequency.exponentialRampToValueAtTime(freq, t + 2.0);
+            gain.disconnect();
           } catch {
             /* 무시 */
           }
-        }
-      });
-      sparkle(chord.sparkle);
-    }, 4600);
+        };
+        osc.start(t);
+        osc.stop(t + part.decay + 0.1);
+      }
+    };
+    // 코드 시작의 낮은 루트음과 옅은 화음. 아르페지오 아래에
+    // 깔려 방송 오프닝의 무게만 잡아 주고 앞으로 나오지 않는다.
+    const chordBed = (chord: { root: number; pad: number[] }, durSec: number) => {
+      const t = ctx.currentTime;
+      const tones: { freq: number; gain: number }[] = [
+        { freq: chord.root, gain: 0.3 },
+        ...chord.pad.map((freq) => ({ freq, gain: 0.055 })),
+      ];
+      for (const tone of tones) {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.value = tone.freq;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(tone.gain, t + 0.45);
+        gain.gain.setValueAtTime(tone.gain, t + Math.max(0.5, durSec - 0.7));
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + durSec + 0.35);
+        osc.connect(gain);
+        gain.connect(filter);
+        osc.onended = () => {
+          try {
+            gain.disconnect();
+          } catch {
+            /* 무시 */
+          }
+        };
+        osc.start(t);
+        osc.stop(t + durSec + 0.5);
+      }
+    };
+    // 한 스텝 0.45초, 코드당 여섯 스텝(2.7초). 첫 음만 살짝
+    // 또렷하게, 나머지는 고르게 작게 둬 시끄럽지 않게 한다.
+    const stepSec = 0.45;
+    const velocities = [0.52, 0.4, 0.44, 0.46, 0.38, 0.34];
+    const pans = [-0.14, 0.05, 0.16, 0.08, -0.05, -0.14];
+    let step = 0;
+    const playStep = () => {
+      if (introPadRef.current?.gen !== gen) return;
+      const chord = chords[Math.floor(step / 6) % chords.length];
+      if (!chord) return;
+      const idx = step % 6;
+      if (idx === 0) chordBed(chord, stepSec * 6);
+      const freq = chord.arp[idx];
+      if (freq) pluck(freq, velocities[idx] ?? 0.4, pans[idx] ?? 0);
+      step += 1;
+    };
+    const timer = window.setInterval(playStep, stepSec * 1000);
     // 멘트 생성이 오래 걸리거나 실패해도 배경음이 영원히 돌지
     // 않게 상한을 둔다.
     const safety = window.setTimeout(() => {
-      stopIntroPad(1.2, 0, gen);
+      stopIntroPad(1.6, 0, gen);
     }, 90000);
     introPadRef.current = { ctx, gain: master, nodes, timer, safety, gen };
-    window.setTimeout(() => sparkle(chords[0]?.sparkle ?? 659.25), 900);
+    // 첫 음은 방송 시작과 함께 바로 울린다(시그널의 첫 박).
+    playStep();
     return gen;
   }, [ensureAudioCtx, stopIntroPad]);
 
   const stopMentAudio = useCallback((opts?: { keepPause?: boolean }) => {
+    // 세대를 먼저 올려, 음성을 받아 오던 옛 멘트의 늦은 콜백이
+    // 이 정리 뒤에 이전 멘트를 다시 틀지 못하게 한다.
+    mentGenRef.current += 1;
     // 멘트를 접으면 일시정지 상태도 함께 접는다. 일시정지로
     // suspend해 둔 AudioContext를 그대로 두면 다음 멘트·오프닝
     // 배경음까지 얼어붙는다. 단, 멘트 구간 재생이 시작되는
@@ -1386,8 +1669,17 @@ export function App() {
       }
     }
     if (mentElRef.current) {
-      mentElRef.current.pause();
-      mentElRef.current.removeAttribute("src");
+      const el = mentElRef.current;
+      el.pause();
+      el.onended = null;
+      el.onerror = null;
+      el.onloadedmetadata = null;
+      el.removeAttribute("src");
+      // src 속성만 지우면 이미 실린 이전 멘트 음원이 요소 안에
+      // 그대로 남아(currentSrc·readyState·duration이 옛 값),
+      // 다음 멘트 시작 순간 옛 음원이 0.1초 새어 나올 수 있다.
+      // 곡 요소(stopPreview)처럼 load()까지 불러 완전히 비운다.
+      el.load();
     }
     mentResolveRef.current?.();
     mentResolveRef.current = null;
@@ -1445,7 +1737,10 @@ export function App() {
       void ctx.resume().catch(() => undefined);
     }
     const el = mentElRef.current;
+    // 활성 멘트 채널이 없을 때(멘트 종료·정리 뒤) 요소에 남은
+    // 음원을 재개로 착각해 이전 멘트를 다시 틀지 않는다.
     if (
+      mentChannelRef.current !== null &&
       el &&
       el.paused &&
       el.src &&
@@ -1469,9 +1764,20 @@ export function App() {
         // 멘트 구간 재생이면 청취자가 걸어 둔 일시정지를 유지한
         // 채 시작한다(미리듣기·다시 듣기는 일시정지와 무관하다).
         respectPause?: boolean;
+        // 재시도에서는 채널을 바꿔 본다. WebAudio가 조용히
+        // 실패한 경우 요소 채널로, 그 반대도 마찬가지다.
+        forceElement?: boolean;
+        // 멘트 글자 수로 본 최소 길이(초). 이보다 훨씬 짧거나
+        // 무음인 음성 파일은 잘린 것으로 보고 실패로 돌려,
+        // 위쪽이 음성을 다시 만들어 멘트를 건너뛰지 않게 한다.
+        expectedMinSec?: number;
       },
     ): Promise<"ok" | "blocked" | "failed"> => {
       stopMentAudio({ keepPause: !!opts?.respectPause });
+      // 이 멘트의 세대. 받아 오는 동안 새 멘트/종료가 세대를
+      // 올리면 이 호출은 조용히 물러난다(이전 멘트 재재생 방지).
+      const gen = mentGenRef.current;
+      const stale = () => gen !== mentGenRef.current;
       setSpeaking(true);
       // 일시정지 구간을 빼고 재는 안전 타이머. 멘트를 오래
       // 멈춰 둬도 타이머가 먼저 끝나 곡으로 넘어가지 않는다.
@@ -1508,6 +1814,9 @@ export function App() {
         // AudioContext가 suspend돼 멘트가 무음으로 얼 수 있다.
         // 볼륨 상한 1.0(부스트 불가)은 감수한다. 멘트 일시정지
         // 중에는 청취자가 화면을 보고 있는 상태라 기존 경로 유지.
+        if (opts?.forceElement) {
+          throw new Error("force element channel");
+        }
         if (
           document.visibilityState === "hidden" &&
           !mentPausedRef.current
@@ -1522,6 +1831,7 @@ export function App() {
             ctx.resume().catch(() => undefined),
             new Promise((r) => window.setTimeout(r, 1000)),
           ]);
+          if (stale()) return "ok";
         }
         // AudioContext가 잠겨 있으면 기다리지 않고 곡과 같은
         // <audio> 채널로 바로 넘긴다. 이 채널은 방송 시작 터치로
@@ -1551,6 +1861,10 @@ export function App() {
           const bytes = await res.arrayBuffer();
           buffer = await ctx.decodeAudioData(bytes);
         }
+        // 받아 오는 동안 새 멘트/종료가 끼어들었으면 이 버퍼를
+        // 시작하지 않는다. 시작하면 이전 멘트가 새 멘트 위에
+        // 겹쳐 새어 나온다.
+        if (stale()) return "ok";
         // 버퍼를 받는 동안 화면이 꺼졌으면 아직 아무것도 들리지
         // 않았으므로 처음부터 요소 채널로 넘긴다(v45).
         if (
@@ -1560,14 +1874,45 @@ export function App() {
           throw new Error("hidden: element channel");
         }
         const readyBuffer = buffer;
+        // 잘리거나 무음인 음성 파일을 그대로 틀면 멘트가
+        // 스킵된 것처럼 곡으로 넘어간다. 글자 수에 비해
+        // 터무니없이 짧거나 피크가 거의 0이면 실패로 돌려
+        // 위쪽이 음성을 다시 만들게 한다(요소 채널로 같은
+        // 파일을 다시 틀어 봐야 같은 결과라 바로 실패다).
+        if (
+          opts?.expectedMinSec &&
+          readyBuffer.duration < opts.expectedMinSec
+        ) {
+          throw new Error("ment audio too short");
+        }
+        let bufferPeak = 0;
+        try {
+          const ch = readyBuffer.getChannelData(0);
+          const stride = Math.max(1, Math.floor(ch.length / 20000));
+          for (let i = 0; i < ch.length; i += stride) {
+            const v = Math.abs(ch[i] ?? 0);
+            if (v > bufferPeak) bufferPeak = v;
+          }
+        } catch {
+          bufferPeak = 1;
+        }
+        if (bufferPeak < 0.001) {
+          throw new Error("ment audio silent");
+        }
         await new Promise<void>((resolve, reject) => {
           const src = ctx.createBufferSource();
           src.buffer = readyBuffer;
           const gain = ctx.createGain();
           gain.gain.value = mentVolumeRef.current;
           mentGainRef.current = gain;
+          // 출력 신호를 실제로 재는 분석기. AudioContext가
+          // running인데 출력 경로가 죽어 무음으로 흐르는
+          // 경우를 잡아 요소 채널로 넘긴다.
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 512;
           src.connect(gain);
-          gain.connect(ctx.destination);
+          gain.connect(analyser);
+          analyser.connect(ctx.destination);
           mentSourceRef.current = src;
           mentChannelRef.current = "webaudio";
           const startCtxTime = ctx.currentTime;
@@ -1656,21 +2001,44 @@ export function App() {
           src.start(ctx.currentTime + leadInSec, 0);
           // 첫 멘트 음성이 실제로 나가는 순간 오프닝 배경음을
           // 접는다. 살짝 먼저 시작해 멘트와 겹쳐 시끄럽지 않게 한다.
-          stopIntroPad(0.9, Math.max(0, leadInSec - 0.2));
+          stopIntroPad(1.4, Math.max(0, leadInSec - 0.2));
           // 재생 중 AudioContext가 OS에 의해 멈추면 소리 없이
           // 멘트 단계만 흘러간다. 감시해서 다른 채널로 넘긴다.
           let stalledChecks = 0;
+          // 시작 후 4초 안에 출력 신호가 한 번도 안 잡히면
+          // 무음으로 흐르는 것으로 보고 요소 채널로 넘긴다.
+          // 멘트 볼륨을 거의 0으로 둔 경우는 청취자 선택이라
+          // 건드리지 않는다.
+          const levelData = new Float32Array(analyser.fftSize);
+          let heardSignal = false;
+          let silentChecks = 0;
           mentWatchRef.current = window.setInterval(() => {
             // 청취자 일시정지로 suspend한 상태는 멈춤 사고가 아니다.
             if (mentPausedRef.current) {
               stalledChecks = 0;
+              silentChecks = 0;
               return;
             }
             if (ctx.state !== "running") {
               stalledChecks += 1;
               if (stalledChecks >= 3) stall();
-            } else {
-              stalledChecks = 0;
+              return;
+            }
+            stalledChecks = 0;
+            if (!heardSignal && mentVolumeRef.current >= 0.02) {
+              try {
+                analyser.getFloatTimeDomainData(levelData);
+                let sum = 0;
+                for (const v of levelData) sum += v * v;
+                const rms = Math.sqrt(sum / levelData.length);
+                if (rms > 0.0005) heardSignal = true;
+              } catch {
+                heardSignal = true;
+              }
+              if (!heardSignal) {
+                silentChecks += 1;
+                if (silentChecks >= 16) stall();
+              }
             }
           }, 250);
           safetyTimer = pauseAwareTimeout(
@@ -1678,10 +2046,27 @@ export function App() {
             finish,
           );
         });
-        setSpeaking(false);
-        mentChannelRef.current = null;
+        if (!stale()) {
+          setSpeaking(false);
+          mentChannelRef.current = null;
+        }
         return "ok";
-      } catch {
+      } catch (err) {
+        // 새 멘트/종료에 밀려난 세대면 요소 폴백으로 이전 멘트를
+        // 다시 틀지 않고 조용히 물러난다.
+        if (stale()) return "ok";
+        // 파일 자체가 잘렸거나 무음이면 요소 채널로 같은
+        // 파일을 틀어 봐야 멘트가 나오지 않는다. 바로 실패로
+        // 돌려 위쪽이 음성을 다시 만들게 한다.
+        if (
+          err instanceof Error &&
+          (err.message === "ment audio too short" ||
+            err.message === "ment audio silent")
+        ) {
+          setSpeaking(false);
+          mentChannelRef.current = null;
+          return "failed";
+        }
         // WebAudio가 안 되면 일반 오디오 요소로 한 번 더 시도한다.
         try {
           const audio = ensureMentAudio();
@@ -1693,23 +2078,95 @@ export function App() {
             (resolve) => {
             let done = false;
             let started = false;
+            let progressTimer = 0;
             const finish = (v: "ok" | "blocked" | "failed") => {
               if (done) return;
               done = true;
+              // 새 멘트/종료에 밀려난 세대면 실패로 돌리지 않는다.
+              // 실패로 돌리면 옛 speak 재시도가 새 멘트를 끊고
+              // 이전 멘트를 다시 만든다.
+              if (stale()) v = "ok";
+              if (progressTimer) window.clearInterval(progressTimer);
               mentResolveRef.current = null;
               mentPendingBeginRef.current = null;
               resolve(v);
             };
             mentResolveRef.current = () => finish("ok");
-            audio.onended = () => finish("ok");
+            audio.onended = () => {
+              // 길이에 비해 너무 일찍 끝났으면 잘린 파일이거나
+              // 재생이 끊긴 것이다. 성공으로 치지 않고 실패로
+              // 돌려 음성을 다시 만들게 한다.
+              if (
+                Number.isFinite(audio.duration) &&
+                audio.duration > 4 &&
+                audio.currentTime < audio.duration * 0.6 &&
+                audio.duration - audio.currentTime > 2
+              ) {
+                finish("failed");
+                return;
+              }
+              finish("ok");
+            };
             // 로딩 오류는 자동재생 막힘이 아니다. 막힘 안내를
             // 띄우지 않고 실패로 구분해 위쪽이 음성을 다시 만든다.
             audio.onerror = () => finish("failed");
             audio.volume = Math.min(1, mentVolumeRef.current);
+            // 새 음원을 싣기 전에 요소를 완전히 비운다. 이전
+            // 멘트 음원이 남아 있으면 src 교체 직후 readyState·
+            // duration이 옛 값을 가리켜, play()가 이전 멘트를
+            // 처음부터 0.1초 틀고 새 음원으로 끊기는 일이 생긴다.
+            audio.pause();
+            audio.removeAttribute("src");
+            audio.load();
             audio.src = url;
-            const startFallback = () => {
-              if (started || done) return;
+            let resolvedUrl = url;
+            try {
+              resolvedUrl = new URL(url, window.location.href).href;
+            } catch {
+              /* 그대로 비교한다 */
+            }
+            let reloadTried = false;
+            const armWait = () => {
+              audio.onloadedmetadata = () => startFallback(false);
+              window.setTimeout(() => startFallback(true), 3000);
+            };
+            const startFallback = (fromTimeout = false) => {
+              if (started || done || stale()) return;
+              if (audio.currentSrc !== resolvedUrl) {
+                // 아직 새 음원으로 교체되지 않았다. 지금 틀면
+                // 이전 멘트가 새어 나오므로 메타데이터를 기다리고,
+                // 타임아웃이면 한 번만 다시 실어 본다. 그래도
+                // 교체가 안 되면 옛 음원을 트는 대신 실패로 돌린다.
+                if (!fromTimeout) {
+                  armWait();
+                  return;
+                }
+                if (!reloadTried) {
+                  reloadTried = true;
+                  audio.src = url;
+                  audio.load();
+                  armWait();
+                  return;
+                }
+                finish("failed");
+                return;
+              }
               started = true;
+              // 글자 수에 비해 터무니없이 짧은 파일은 잘린
+              // 음성이다. 틀어 봐야 멘트가 스킵되므로 실패로
+              // 돌려 다시 만들게 한다. 단, WebAudio에서 들린
+              // 위치부터 잇는 경우(startOffset>0)는 남은
+              // 길이가 짧은 게 정상이라 검사하지 않는다.
+              if (
+                startOffset === 0 &&
+                opts?.expectedMinSec &&
+                Number.isFinite(audio.duration) &&
+                audio.duration > 0 &&
+                audio.duration < opts.expectedMinSec
+              ) {
+                finish("failed");
+                return;
+              }
               if (Number.isFinite(audio.duration) && audio.duration > 0) {
                 if (startOffset >= audio.duration - 0.05) {
                   finish("ok");
@@ -1725,31 +2182,54 @@ export function App() {
                 }
               }
               const begin = () => {
-                if (done) return;
+                if (done || stale()) return;
                 mentPendingBeginRef.current = null;
                 if (Number.isFinite(audio.duration) && audio.duration > 0) {
                   pauseAwareTimeout(
                     Math.max(0, audio.duration - audio.currentTime) * 1000 +
                       8000,
-                    () => finish("ok"),
+                    () => {
+                      // 안전 타이머가 끝났는데 재생 위치가 끝에
+                      // 못 갔으면 무음으로 멈춰 있던 것이다.
+                      // 성공으로 치면 멘트가 스킵된 채 곡으로
+                      // 넘어가므로 실패로 돌린다.
+                      finish(
+                        audio.ended ||
+                          audio.currentTime >= audio.duration - 1.5
+                          ? "ok"
+                          : "failed",
+                      );
+                    },
                   );
                 } else {
-                  pauseAwareTimeout(75000, () => finish("ok"));
+                  pauseAwareTimeout(75000, () => finish("failed"));
                 }
-                stopIntroPad(0.7);
+                stopIntroPad(1.2);
                 // 방송 시작 터치로 풀어 둔 요소라 보통 바로 재생된다.
                 // 잠금 해제 play()와 겹쳐 한 번 거절돼도 짧게 쉬고
                 // 한 번 더 시도하고, 그래도 NotAllowedError일 때만
                 // 진짜 막힘으로 본다.
                 const attemptPlay = (retriesLeft: number) => {
+                  // 재시도 타이머가 새 멘트/종료 뒤에 도착하면
+                  // 요소를 다시 틀지 않는다(이전 멘트 재재생 방지).
+                  if (done || stale()) return;
                   audio.play().catch((err: unknown) => {
                     if (done || mentPausedRef.current) return;
                     const name =
                       err instanceof Error ? err.name : "";
-                    if (name === "NotAllowedError" && retriesLeft > 0) {
+                    // 잠금 해제 play()와 겹친 거절(NotAllowed)과
+                    // 로딩 교체로 끊긴 재생(Abort)은 잠시 뒤
+                    // 다시 틀면 보통 된다. 방송 시작 직후 첫
+                    // 멘트에서 이 겹침이 생기면 멘트만 스킵되고
+                    // 곡이 나왔으므로 몇 번 더 시도한다.
+                    if (
+                      (name === "NotAllowedError" ||
+                        name === "AbortError") &&
+                      retriesLeft > 0
+                    ) {
                       window.setTimeout(
                         () => attemptPlay(retriesLeft - 1),
-                        350,
+                        700,
                       );
                       return;
                     }
@@ -1758,14 +2238,54 @@ export function App() {
                     );
                   });
                 };
-                attemptPlay(1);
-                // play()가 영영 pending이면 멘트 단계가 멈춘다.
-                // 시작이 확인 안 되면 실패로 끝내 곡으로 넘어간다.
+                attemptPlay(4);
+                // play()가 pending이거나, 재생 중인데 위치가
+                // 나아가지 않으면(버퍼링 멈춤) 멘트가 무음으로
+                // 흘러 스킵된다. 위치 진행을 확인해 한 번 더
+                // 틀어 보고, 그래도 안 나아가면 실패로 돌려
+                // 음성 재생성·채널 교체로 이어지게 한다.
                 // 일시정지 구간은 세지 않는다.
-                pauseAwareTimeout(3500, () => {
-                  if (!done && audio.paused && !audio.ended) {
-                    finish("failed");
+                // 재생 도중 위치가 멈춰 서면 무음 멘트로 흘러
+                // 스킵된다. 2초마다 진행을 재서 6초 넘게 안
+                // 나아가면 한 번 더 틀고, 그래도 멈춰 있으면
+                // 실패로 돌린다.
+                let lastPos = audio.currentTime;
+                let stuckChecks = 0;
+                let stuckRetried = false;
+                progressTimer = window.setInterval(() => {
+                  if (done || stale() || audio.ended || mentPausedRef.current) {
+                    stuckChecks = 0;
+                    lastPos = audio.currentTime;
+                    return;
                   }
+                  if (audio.currentTime - lastPos >= 0.5) {
+                    stuckChecks = 0;
+                  } else if (!audio.paused) {
+                    stuckChecks += 1;
+                    if (stuckChecks >= 3 && !stuckRetried) {
+                      stuckRetried = true;
+                      stuckChecks = 0;
+                      attemptPlay(2);
+                    } else if (stuckChecks >= 3) {
+                      finish("failed");
+                      return;
+                    }
+                  }
+                  lastPos = audio.currentTime;
+                }, 2000);
+                const beginAt = audio.currentTime;
+                pauseAwareTimeout(3500, () => {
+                  if (done || audio.ended) return;
+                  if (audio.currentTime - beginAt >= 0.3) return;
+                  attemptPlay(2);
+                  pauseAwareTimeout(3000, () => {
+                    if (done || audio.ended) return;
+                    if (audio.currentTime - beginAt < 0.3) {
+                      finish(
+                        audio.paused ? "blocked" : "failed",
+                      );
+                    }
+                  });
                 });
               };
               // 멘트 일시정지 중이면 위치만 잡아 두고, 재개 버튼이
@@ -1776,20 +2296,26 @@ export function App() {
                 begin();
               }
             };
-            if (audio.readyState >= 1) {
+            // readyState만 믿지 않는다. src 교체 직후에는 이전
+            // 음원의 readyState가 남아 있을 수 있어, currentSrc가
+            // 새 멘트로 바뀐 경우에만 즉시 시작한다.
+            if (audio.readyState >= 1 && audio.currentSrc === resolvedUrl) {
               startFallback();
             } else {
-              audio.onloadedmetadata = startFallback;
-              window.setTimeout(startFallback, 3000);
+              armWait();
             }
           });
-          setSpeaking(false);
-          mentChannelRef.current = null;
+          if (!stale()) {
+            setSpeaking(false);
+            mentChannelRef.current = null;
+          }
           return result;
         } catch {
-          setSpeaking(false);
-          mentChannelRef.current = null;
-          return "failed";
+          if (!stale()) {
+            setSpeaking(false);
+            mentChannelRef.current = null;
+          }
+          return stale() ? "ok" : "failed";
         }
       }
     },
@@ -1821,70 +2347,58 @@ export function App() {
           window.setTimeout(resolve, waitSec * 1000),
         );
       };
-      if (audioUrl) {
-        const result = await playMentAudio(audioUrl, opts);
+      // 멘트 음성이 한 번 실패했다고 바로 곡으로 넘어가면
+      // 방송 시작 첫 멘트가 스킵된 것처럼 들린다. 음성을
+      // 다시 만들고 채널을 바꿔 가며 몇 번 더 시도한 뒤에야
+      // 곡으로 넘어간다. 구간 음성이 비어 있는 경우도 같은
+      // 재시도 흐름을 탄다(기계소리로 대신 읽지 않는다).
+      const expectedMinSec = Math.max(2, text.length / 14);
+      let url = audioUrl;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (!url) {
+          setNotice("멘트 음성을 다시 만드는 중…");
+          try {
+            const made = await api.synthesizeMentAudio({
+              text,
+              voice: choice,
+            });
+            url = made.audioUrl;
+          } catch {
+            url = null;
+          }
+          if (!url) {
+            await new Promise((resolve) =>
+              window.setTimeout(resolve, 1200),
+            );
+            continue;
+          }
+          setNotice("");
+        }
+        const result = await playMentAudio(url, {
+          ...opts,
+          expectedMinSec,
+          // 두 번째 시도부터는 요소 채널로 바꿔 본다.
+          forceElement: attempt === 1,
+        });
         if (result === "ok") {
           setNeedSoundTap(false);
+          setNotice("");
           return;
         }
         if (result === "blocked") {
           await handleBlocked();
           return;
         }
-        // 음성 파일을 못 읽은 경우: 같은 멘트를 다시 만들어
-        // 한 번 더 재생한다. 터치 안내는 띄우지 않는다.
-        try {
-          const made = await api.synthesizeMentAudio({ text, voice: choice });
-          if (made.audioUrl) {
-            const retry = await playMentAudio(made.audioUrl, opts);
-            if (retry === "ok") {
-              setNeedSoundTap(false);
-              setNotice("");
-              return;
-            }
-            if (retry === "blocked") {
-              await handleBlocked();
-              return;
-            }
-          }
-        } catch {
-          /* 아래 안내로 넘어간다 */
+        // 실패한 파일은 버리고 다음 시도에서 새로 만든다.
+        url = null;
+        if (attempt < 2) {
+          setNotice("멘트 음성을 다시 만드는 중…");
         }
-        setNotice("멘트 음성을 재생하지 못했어요. 곡으로 넘어가요.");
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        return;
-      }
-      // 구간 음성이 비어 있으면 기계소리로 대신 읽지 않고,
-      // 서버 음성을 그 자리에서 한 번 더 만들어 본다.
-      // 긴 멘트 생성이 시간 예산에 걸려 비어 오는 경우가 있었다.
-      setNotice("멘트 음성을 다시 만드는 중…");
-      try {
-        const made = await api.synthesizeMentAudio({
-          text,
-          voice: choice,
-        });
-        if (made.audioUrl) {
-          setNotice("");
-          const result = await playMentAudio(made.audioUrl, opts);
-          if (result === "ok") {
-            setNeedSoundTap(false);
-            return;
-          }
-          if (result === "blocked") {
-            await handleBlocked();
-            return;
-          }
-          setNotice("멘트 음성을 재생하지 못했어요. 곡으로 넘어가요.");
-          await new Promise((resolve) => window.setTimeout(resolve, 1500));
-          return;
-        }
-      } catch {
-        /* 아래 안내로 넘어간다 */
       }
       setNotice(
-        `${voiceLabel(choice)} 음성을 만들지 못했어요. 멘트 없이 곡으로 넘어가요.`,
+        `${voiceLabel(choice)} 음성을 재생하지 못했어요. 곡으로 넘어가요.`,
       );
-      await new Promise((resolve) => window.setTimeout(resolve, 2500));
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
     },
     [playMentAudio, setNeedSoundTap],
   );
@@ -1925,6 +2439,9 @@ export function App() {
       setNotice("");
       void runSegmentRef.current?.(segment, {
         resume: null,
+        // 목소리를 꺼 둔 채 기록 멘트로 연 방송이어도, 소리
+        // 켜기 터치로 되살리는 멘트는 그대로 들려준다.
+        forceMent: true,
       }).catch(() => undefined);
       return;
     }
@@ -2233,14 +2750,17 @@ export function App() {
       url: string,
       isFull: boolean,
       startAtSec = 0,
+      opts?: { paused?: boolean },
     ) => {
       // 곡 소리가 나기 시작하면 오프닝 배경음은 접는다(멘트 없이
       // 곡으로 바로 온 경우 포함). 패드가 없으면 아무 일도 없다.
-      stopIntroPad(0.9);
+      stopIntroPad(1.4);
       clearWatchdog();
       setEmbed(null);
       loadedIdRef.current = null;
-      userPausedRef.current = false;
+      // 일시정지 중 소리만으로 바꾼 경우: 음원을 그 위치에 걸어만
+      // 두고 재생은 하지 않는다. 재생 버튼이 이 요소를 이어 튼다.
+      userPausedRef.current = !!opts?.paused;
       previewModeRef.current = true;
       fullSongRef.current = isFull;
       playerStateRef.current = -1;
@@ -2248,7 +2768,7 @@ export function App() {
       setProgress({ cur: Math.max(0, startAtSec), dur: 0 });
       setPlaying(false);
       setNeedSoundTap(false);
-      setPlayerLabel("버퍼링 중…");
+      setPlayerLabel(opts?.paused ? "일시정지" : "버퍼링 중…");
       const audio = ensureSongAudio();
       const seq = ++songPlaySeqRef.current;
       pendingFastUnmuteRef.current = null;
@@ -2266,6 +2786,7 @@ export function App() {
           /* 메타데이터 도착 시 다시 seek한다 */
         }
       }
+      if (opts?.paused) return;
       // 시네마 패턴: 먼저 소리 있는 재생을 시도하고, 자동재생 정책에
       // 막히면 무음 재생으로 출발한 뒤 50ms 뒤 + playing 순간에
       // 언뮤트를 시도한다. 그래도 막히면 배지를 띄우고 화면 어디든
@@ -2371,12 +2892,15 @@ export function App() {
   playSongAudioRef.current = playSongAudio;
 
   const loadCandidate = useCallback(
-    (index: number, startAtSec = 0) => {
+    (index: number, startAtSec = 0, opts?: { paused?: boolean }) => {
       const id = candidatesRef.current[index];
       if (!id) return;
-      stopIntroPad(0.9);
+      stopIntroPad(1.4);
       loadedIdRef.current = id;
-      userPausedRef.current = false;
+      // 일시정지 중 화면 보기로 바꾼 경우: autoplay를 끄고 영상을
+      // 그 위치에 띄워만 둔다. 재생 버튼(또는 영상 직접 탭)이
+      // 이어 틀고, 그때 PLAYING 수신에서 언뮤트까지 이어진다.
+      userPausedRef.current = !!opts?.paused;
       previewModeRef.current = false;
       songPlaySeqRef.current += 1;
       pendingFastUnmuteRef.current = null;
@@ -2395,8 +2919,13 @@ export function App() {
       setProgress({ cur: Math.max(0, startAtSec), dur: 0 });
       setPlaying(false);
       setNeedSoundTap(false);
-      setPlayerLabel("버퍼링 중…");
-      setEmbed({ id, nonce: Date.now(), startSec: Math.floor(Math.max(0, startAtSec)) });
+      setPlayerLabel(opts?.paused ? "일시정지" : "버퍼링 중…");
+      setEmbed({
+        id,
+        nonce: Date.now(),
+        startSec: Math.floor(Math.max(0, startAtSec)),
+        autoplay: !opts?.paused,
+      });
       clearWatchdog();
       watchdogRef.current.push(
         window.setTimeout(() => {
@@ -2449,9 +2978,16 @@ export function App() {
         // 준비된 새 멘트가 곧바로 이어져 누른 곡이 무시된다.
         // 소리가 나면 1초 인터벌 안전망이 준비를 시작한다.
         deferPrefetchUntilPlaying?: boolean;
+        // 일시정지 중 화면 보기↔소리만 전환: 채널만 바꾸고
+        // 멈춘 상태와 위치를 그대로 유지한다.
+        startPaused?: boolean;
+        // 설정에서 채널만 바꾼 경우. 소리만으로 바꿨는데 전곡
+        // 음원을 못 받으면 유튜브 채널에 남는다는 안내를 띄운다.
+        channelSwitch?: boolean;
       },
     ) => {
       const startAtSec = Math.max(0, opts?.startAtSec ?? 0);
+      const startPaused = !!opts?.startPaused;
       setCurrent(song);
       currentSongRef.current = song;
       // 멘트 구간 곡이 아니면 현재 구간을 비운다. 직접 누른 곡
@@ -2473,7 +3009,9 @@ export function App() {
       const token = ++playTokenRef.current;
       if (!forceVideo && !showVideoRef.current) {
         if (song.songAudioUrl) {
-          playSongAudio(song, playableSongUrl(song.songAudioUrl), true, startAtSec);
+          playSongAudio(song, playableSongUrl(song.songAudioUrl), true, startAtSec, {
+            paused: startPaused,
+          });
           return;
         }
         if (song.videoId) {
@@ -2484,28 +3022,52 @@ export function App() {
           const prep = prepareSongAudio(videoId, null, song.altVideoIds, {
             retry: true,
           });
-          const waitMs = opts?.fullWaitMs ?? (song.previewUrl ? 15000 : 20000);
+          // 일시정지 중 전환은 전곡 준비를 기다리며 빈 화면을
+          // 만들지 않는다. 폴백 채널을 멈춘 채로 먼저 걸고,
+          // 전곡이 도착하면 멈춘 위치 그대로 갈아탄다.
+          const waitMs = startPaused
+            ? 0
+            : (opts?.fullWaitMs ?? (song.previewUrl ? 15000 : 20000));
           const fallback = () => {
             if (song.previewUrl && startAtSec < 25) {
-              playSongAudio(song, song.previewUrl, false, startAtSec);
+              playSongAudio(song, song.previewUrl, false, startAtSec, {
+                paused: startPaused,
+              });
             } else {
               candidatesRef.current = [videoId, ...(song.altVideoIds ?? [])];
-              loadCandidate(0, startAtSec);
+              loadCandidate(0, startAtSec, { paused: startPaused });
             }
           };
           // 전곡이 늦게 준비되면 폴백 채널을 먼저 틀고, 전곡이
-          // 도착하면 그 위치로 갈아탄다.
+          // 도착하면 그 위치로 갈아탄다. 도착 시점에 일시정지
+          // 중이면(전환 중 멈췄거나 멈춘 채 전환했으면) 소리를
+          // 내지 않고 멈춘 위치에 걸어만 둔다.
           const switchWhenReady = () => {
             if (!prep) return;
             void prep.then((audioUrl) => {
-              if (!audioUrl || token !== playTokenRef.current) return;
+              if (token !== playTokenRef.current) return;
+              if (!audioUrl) {
+                if (
+                  opts?.channelSwitch &&
+                  !showVideoRef.current &&
+                  loadedIdRef.current
+                ) {
+                  setNotice(
+                    "전곡 음원을 못 받아 유튜브 소리로 이어져요. 화면을 끄면 멈출 수 있어요.",
+                  );
+                }
+                return;
+              }
               if (fullSongRef.current && previewModeRef.current) return;
               const ready = { ...song, songAudioUrl: audioUrl };
               currentSongRef.current = ready;
               setCurrent(ready);
               setNotice("");
               const atSec = Math.max(0, localSongPositionSec());
-              playSongAudio(ready, playableSongUrl(audioUrl), true, atSec);
+              playSongAudio(ready, playableSongUrl(audioUrl), true, atSec, {
+                paused:
+                  phaseRef.current === "paused" && userPausedRef.current,
+              });
             });
           };
           if (waitMs <= 0 || !prep) {
@@ -2535,7 +3097,10 @@ export function App() {
               currentSongRef.current = ready;
               setCurrent(ready);
               setNotice("");
-              playSongAudio(ready, playableSongUrl(audioUrl), true, startAtSec);
+              playSongAudio(ready, playableSongUrl(audioUrl), true, startAtSec, {
+                paused:
+                  phaseRef.current === "paused" && userPausedRef.current,
+              });
             } else {
               fallback();
               switchWhenReady();
@@ -2544,13 +3109,17 @@ export function App() {
           return;
         }
         if (song.previewUrl && startAtSec < 25) {
-          playSongAudio(song, song.previewUrl, false, startAtSec);
+          playSongAudio(song, song.previewUrl, false, startAtSec, {
+            paused: startPaused,
+          });
           return;
         }
       }
       if (!song.videoId) {
         if (song.previewUrl) {
-          playSongAudio(song, song.previewUrl, false, startAtSec);
+          playSongAudio(song, song.previewUrl, false, startAtSec, {
+            paused: startPaused,
+          });
           return;
         }
         setPlaying(false);
@@ -2559,7 +3128,7 @@ export function App() {
         return;
       }
       candidatesRef.current = [song.videoId, ...(song.altVideoIds ?? [])];
-      loadCandidate(0, startAtSec);
+      loadCandidate(0, startAtSec, { paused: startPaused });
     },
     [
       loadCandidate,
@@ -2665,13 +3234,39 @@ export function App() {
       if (liveRef.current.voiceChoice === "off" && !opts?.forceMent) {
         await new Promise((resolve) => window.setTimeout(resolve, 500));
       } else if (opts?.forceMent && segment.audioUrl) {
-        const result = await playMentAudio(segment.audioUrl, {
+        const expectedMinSec = Math.max(2, segment.ment.length / 14);
+        let result = await playMentAudio(segment.audioUrl, {
           cacheKey: segment.audioBlobKey,
           respectPause: true,
+          expectedMinSec,
         });
-        if (result === "blocked") {
+        if (result === "failed") {
+          // 채널을 바꿔 한 번 더 틀고, 그래도 안 되면 음성을
+          // 다시 만들어 재생한다. 바로 곡으로 넘어가면 누른
+          // 멘트가 스킵된 것처럼 들린다.
+          result = await playMentAudio(segment.audioUrl, {
+            cacheKey: segment.audioBlobKey,
+            respectPause: true,
+            expectedMinSec,
+            forceElement: true,
+          });
+        }
+        if (result === "failed" && liveRef.current.voiceChoice !== "off") {
+          await speak(segment.ment, null, segment.voiceError, {
+            respectPause: true,
+          });
+        } else if (result === "blocked") {
           setNeedSoundTap(true);
           setNotice("멘트 음성 재생이 막혔어요. 화면을 한 번 눌러주세요.");
+          // 바로 곡으로 넘어가지 않고 멘트 길이만큼 기다린다.
+          // 그 사이 화면을 누르면 멘트 처음부터 다시 나온다.
+          const waitSec = Math.min(
+            35,
+            Math.max(2, segment.ment.length / 7),
+          );
+          await new Promise((resolve) =>
+            window.setTimeout(resolve, waitSec * 1000),
+          );
         } else if (result !== "ok") {
           setNotice("멘트 음성을 재생하지 못했어요. 곡으로 넘어가요.");
         }
@@ -2803,7 +3398,11 @@ export function App() {
         prefetchPromiseRef.current &&
         !(intent === "advance" && fallbackPrefetchRef.current)
       ) {
-        setBusy("DJ가 다음 곡을 고르는 중…");
+        setBusy(
+          intent === "start"
+            ? "DJ가 방송을 여는 중…"
+            : "DJ가 다음 곡을 고르는 중…",
+        );
         await Promise.race([
           prefetchPromiseRef.current.catch(() => null),
           new Promise((resolve) => window.setTimeout(resolve, 90000)),
@@ -2813,15 +3412,32 @@ export function App() {
         }
         setBusy("");
       }
-      // 미리 준비해 둔 다음 멘트가 있으면 곡 종료 즉시 이어진다.
-      // 단, 옛 주제로 준비된 멘트·곡은 폐기하고 새로 만든다.
+      // 미리 준비해 둔 다음 멘트가 있으면 곡 종료 즉시, 방송을
+      // 종료했다 다시 시작할 때도 생성 대기 없이 바로 이어진다.
+      // 단, 주제·장르·목소리·멘트 길이 중 하나라도 준비할 때와
+      // 다르면 옛 기준으로 준비된 멘트·곡은 폐기하고 새로 만든다.
       // 채팅 맥락 재생성이 아직 안 끝났으면 자동 전환에 한해 옛
       // 준비분 폴백을 써서 전환을 늦추지 않는다.
       const readyEntry = !hint
         ? (prefetchedRef.current ??
           (intent === "advance" ? fallbackPrefetchRef.current : null))
         : null;
-      if (readyEntry && readyEntry.topic === liveRef.current.topic) {
+      const externalStale =
+        !!readyEntry &&
+        ["weather", "news", "issue"].includes(
+          readyEntry.segment.segmentType ?? "",
+        ) &&
+        Date.now() - readyEntry.preparedAt > 3 * 60 * 60_000;
+      if (
+        readyEntry &&
+        !externalStale &&
+        samePreparedCriteria(readyEntry.criteria, {
+          topic: liveRef.current.topic,
+          genre: genreOverride ?? liveRef.current.genre,
+          voiceChoice: liveRef.current.voiceChoice,
+          mentLength: liveRef.current.mentLength,
+        })
+      ) {
         prefetchedRef.current = null;
         fallbackPrefetchRef.current = null;
         // 재생성 중이던 프리페치가 뒤늦게 도착해 다음 준비분으로
@@ -2829,6 +3445,7 @@ export function App() {
         prefetchGenRef.current += 1;
         prefetchPromiseRef.current = null;
         setNextMentState("");
+        setBusy("");
         revealWithRetry(readyEntry.segment);
         setNotice("");
         await runSegment(readyEntry.segment);
@@ -3109,6 +3726,16 @@ export function App() {
       const prev = playerStateRef.current;
       playerStateRef.current = stateCode;
       if (stateCode === YT_PLAYING) {
+        // 일시정지 중 영상을 직접 눌러 재생한 경우. 방송 상태도
+        // 재생 중으로 맞춰 언뮤트·다음 멘트 준비가 이어지게 한다.
+        if (
+          userPausedRef.current &&
+          phaseRef.current === "paused" &&
+          loadedIdRef.current
+        ) {
+          userPausedRef.current = false;
+          phaseRef.current = "song";
+        }
         setPlaying(true);
         setPlayerLabel("재생 중");
         setNeedSoundTap(false);
@@ -3411,13 +4038,18 @@ export function App() {
     const padGen = startIntroPad();
     if (padGen) setPlayerLabel("오프닝 배경음 중");
     directPlayRef.current = null;
+    // 이전 방송의 곡 오류 전환 타이머가 남아 있으면 첫 멘트
+    // 생성 중에 끼어들어 구간을 바꿀 수 있어 먼저 걷어낸다.
+    if (endedTimerRef.current) window.clearTimeout(endedTimerRef.current);
     const token = ++intentSeqRef.current;
     broadcastingRef.current = true;
     setBroadcasting(true);
     liveRef.current.broadcasting = true;
     setNotice("");
     setBusy("DJ가 방송을 여는 중…");
-    discardPrefetch();
+    // 종료 전에 준비해 둔 다음 멘트·곡은 버리지 않는다. 기준
+    // 복원 뒤에도 주제·장르·목소리·멘트 길이가 준비할 때와
+    // 같으면 fetchAndRun이 생성 대기 없이 바로 이어 튼다.
     cancelNextPrep();
     await ensureCriteria();
     // 기다리는 동안 종료했거나 다시 시작했으면 이 시작은 무효다.
@@ -3429,8 +4061,11 @@ export function App() {
   };
 
   const stopLocalBroadcast = () => {
-    // 진행 중이던 멘트 생성·채팅 답장 큐를 전부 무효로 한다.
-    // 뒤늦게 도착한 구간이 방송을 되살리거나 끼어들지 않는다.
+    // 진행 중이던 멘트 생성·채팅 답장 큐를 무효로 해 뒤늦게
+    // 도착한 구간이 방송을 되살리지 않게 한다. 단 이미 준비가
+    // 완료된(또는 준비 중인) 다음 멘트·곡은 폐기하지 않는다.
+    // 다음 방송 시작 때 주제·장르·목소리·멘트 길이가 그대로면
+    // 바로 재사용하고, 그 사이 설정이 바뀌면 그때 폐기한다.
     intentSeqRef.current += 1;
     fetchSeqRef.current += 1;
     directPlayRef.current = null;
@@ -3440,7 +4075,6 @@ export function App() {
     phaseRef.current = "idle";
     playTokenRef.current += 1;
     mentRunRef.current += 1;
-    discardPrefetch();
     cancelNextPrep();
     if (endedTimerRef.current) window.clearTimeout(endedTimerRef.current);
     clearWatchdog();
@@ -3607,6 +4241,73 @@ export function App() {
         }
       : null);
 
+  // v58 블루투스 다음곡 키: 핸드폰 브라우저에서 실제로 재생 중인
+  // 곡 오디오 요소가 만드는 미디어 세션에 nexttrack 핸들러만
+  // 얹는다. 재생/일시정지는 지금도 잘 되므로 play/pause 핸들러를
+  // 등록해 브라우저 기본 동작을 가로채지 않고, previoustrack·
+  // stop·playbackState·position state도 건드리지 않는다. 무음
+  // 루프 같은 별도 재생 요소도 만들지 않는다(2026-12-18 알림바
+  // 롤백 교훈: 배경재생을 깨뜨린 건 무음 루프와 세션 가로채기였다).
+  // 다음곡 키는 화면의 「다음곡 추천」 버튼과 완전히 같은 경로다.
+  // 멘트 중 눌러도 멘트+곡을 건너뛰어 다음 멘트로 넘어가고,
+  // 멘트 생성 중(busy)에는 버튼이 비활성인 것과 같이 받지 않는다.
+  const nextTrackRef = useRef<() => void>(() => undefined);
+  nextTrackRef.current = () => {
+    if (!busy) void nextSong();
+  };
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.setActionHandler("nexttrack", () => {
+        nextTrackRef.current();
+      });
+    } catch {
+      // 미지원 브라우저·인앱 WebView에서는 조용히 무시한다.
+      return;
+    }
+    return () => {
+      try {
+        navigator.mediaSession.setActionHandler("nexttrack", null);
+      } catch {
+        // 무시
+      }
+    };
+  }, []);
+
+  // 차량·이어폰 화면에 지금 곡 제목/가수가 뜨도록 메타데이터만
+  // 맞춘다. 방송 중일 때만 쓰고, 방송을 끄면 걷어낸다. 재생
+  // 상태(playbackState)는 실제 요소 재생을 브라우저가 그대로
+  // 반영하게 두어 재생/일시정지 동작에 끼어들지 않는다.
+  const mediaMetadataSetRef = useRef(false);
+  const mediaTitle = displaySong?.title ?? "";
+  const mediaArtist = displaySong?.artist ?? "";
+  const mediaArtwork = displaySong?.artworkUrl ?? null;
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    try {
+      if (!broadcasting) {
+        if (mediaMetadataSetRef.current) {
+          navigator.mediaSession.metadata = null;
+          mediaMetadataSetRef.current = false;
+        }
+        return;
+      }
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: speaking
+          ? mediaTitle
+            ? `DJ 멘트 · ${mediaTitle}`
+            : "DJ 멘트"
+          : mediaTitle || "새벽 DJ 라디오",
+        artist: mediaArtist || "새벽 DJ",
+        album: "새벽 DJ 라디오",
+        artwork: mediaArtwork ? [{ src: mediaArtwork }] : [],
+      });
+      mediaMetadataSetRef.current = true;
+    } catch {
+      // 메타데이터 실패가 재생을 막으면 안 된다.
+    }
+  }, [broadcasting, speaking, mediaTitle, mediaArtist, mediaArtwork]);
+
   // 가사 버튼을 켠 동안에만 지금 곡 가사를 가져온다. 곡이 바뀌면
   // 새 곡 가사로 따라가고, 끄면 가져오지도 보여주지도 않는다.
   const lyricsTitle = lyricsTarget?.title ?? displaySong?.title ?? "";
@@ -3616,20 +4317,59 @@ export function App() {
     displaySong.title === lyricsTitle &&
     displaySong.artist === lyricsArtist;
   const lyricsKey = lyricsTitle ? `${lyricsArtist}|${lyricsTitle}` : "";
+  // 멘트 중 progress.dur는 멘트 길이 추정치라 곡 길이로 쓰지
+  // 않는다. 실제 곡 길이를 알게 되는 순간(메타데이터 도착)
+  // 아래 이펙트가 다시 돌아 길이 다른 캐시를 교체한다.
+  const lyricsActualDurationSec =
+    lyricsIsCurrentSong && !speaking && progress.dur > 60
+      ? Math.round(progress.dur)
+      : null;
+  const lyricsCacheUsable = (
+    key: string,
+    data: ApiResponse<typeof api, "getLyrics">,
+    durationSec: number | null,
+  ) => {
+    if (data.error) return false;
+    if (
+      durationSec === null ||
+      data.sourceDurationSec === null ||
+      Math.abs(data.sourceDurationSec - durationSec) <= 10
+    ) {
+      return true;
+    }
+    const attempted = lyricsDurationAttemptRef.current.get(key);
+    return attempted !== undefined && Math.abs(attempted - durationSec) <= 3;
+  };
+  const rememberLyricsDurationAttempt = (
+    key: string,
+    data: ApiResponse<typeof api, "getLyrics">,
+    durationSec: number | null,
+  ) => {
+    if (durationSec === null || data.error || data.needsTranslation) return;
+    if (
+      data.sourceDurationSec !== null &&
+      Math.abs(data.sourceDurationSec - durationSec) > 10
+    ) {
+      lyricsDurationAttemptRef.current.set(key, durationSec);
+    } else {
+      lyricsDurationAttemptRef.current.delete(key);
+    }
+  };
   useEffect(() => {
     if (!showLyrics || !lyricsKey) return;
+    const durationSec =
+      lyricsActualDurationSec ??
+      (lyricsIsCurrentSong && timeRef.current.dur > 60
+        ? Math.round(timeRef.current.dur)
+        : null);
     const cached = lyricsCacheRef.current.get(lyricsKey);
-    if (cached && !cached.error) {
+    if (cached && lyricsCacheUsable(lyricsKey, cached, durationSec)) {
       setLyrics({ key: lyricsKey, data: cached });
       setLyricsLoading(false);
       return;
     }
     let cancelled = false;
     setLyricsLoading(true);
-    const durationSec =
-      lyricsIsCurrentSong && timeRef.current.dur > 0
-        ? Math.round(timeRef.current.dur)
-        : null;
     // 원문 가사를 먼저 바로 띄우고, 외국어면 한국어 번역을 뒤에서
     // 받아 각 원문 줄 바로 아래에 붙인다. 번역이 끝날 때까지 빈
     // 화면으로 기다리지 않고, 원문은 사라지지 않는다.
@@ -3640,7 +4380,10 @@ export function App() {
         setLyrics({ key: lyricsKey, data });
         setLyricsLoading(false);
         if (!data.found || !data.needsTranslation) {
-          if (!data.error) lyricsCacheRef.current.set(lyricsKey, data);
+          if (!data.error) {
+            lyricsCacheRef.current.set(lyricsKey, data);
+            rememberLyricsDurationAttempt(lyricsKey, data, durationSec);
+          }
           return;
         }
         const ko = await api
@@ -3648,6 +4391,7 @@ export function App() {
           .catch(() => null);
         if (cancelled || !ko || ko.error) return;
         lyricsCacheRef.current.set(lyricsKey, ko);
+        rememberLyricsDurationAttempt(lyricsKey, ko, durationSec);
         setLyrics({ key: lyricsKey, data: ko });
       })
       .catch(() => {
@@ -3671,14 +4415,22 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [showLyrics, lyricsKey, lyricsTitle, lyricsArtist, lyricsRetry, lyricsIsCurrentSong]);
+    // lyricsCacheUsable·rememberLyricsDurationAttempt는 ref만 읽는다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showLyrics, lyricsKey, lyricsTitle, lyricsArtist, lyricsRetry, lyricsIsCurrentSong, lyricsActualDurationSec]);
 
   useEffect(() => {
     if (!playing || !displaySong?.title) return;
     const key = `${displaySong.artist}|${displaySong.title}`;
-    if (lyricsCacheRef.current.has(key) || lyricsWarmedRef.current.has(key)) {
-      return;
-    }
+    // 실제 길이를 모른 채 미리 받으면 길이 다른 버전이 캐시에
+    // 굳을 수 있다. 길이가 도착하면 progress.dur 변화로 다시
+    // 돌아 그때 데운다. 이미 캐시가 있어도 길이 다르면 교체한다.
+    const durationSec =
+      progress.dur > 60 ? Math.round(progress.dur) : null;
+    if (durationSec === null) return;
+    const cached = lyricsCacheRef.current.get(key);
+    if (cached && lyricsCacheUsable(key, cached, durationSec)) return;
+    if (lyricsWarmedRef.current.has(key) && !cached) return;
     lyricsWarmedRef.current.add(key);
     const title = displaySong.title;
     const artist = displaySong.artist;
@@ -3687,19 +4439,21 @@ export function App() {
         .getLyrics({
           title,
           artist,
-          durationSec:
-            timeRef.current.dur > 0 ? Math.round(timeRef.current.dur) : null,
+          durationSec,
           translate: true,
         })
         .then((data) => {
-          if (!data.error) lyricsCacheRef.current.set(key, data);
+          if (!data.error) {
+            lyricsCacheRef.current.set(key, data);
+            rememberLyricsDurationAttempt(key, data, durationSec);
+          }
         })
         .catch(() => undefined);
     }, 3000);
     return () => window.clearTimeout(t);
     // displaySong 객체는 렌더마다 새로 생길 수 있어 곡 키로만 본다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, displaySong?.title, displaySong?.artist]);
+  }, [playing, displaySong?.title, displaySong?.artist, progress.dur]);
 
   // 가사가 열려 있고 지금 곡이 재생 중이면 실제 재생 위치를
   // 100ms마다 읽어 가사 줄이 소리와 같이 흐르게 한다.
@@ -3714,82 +4468,261 @@ export function App() {
 
   // 싱크 가사면 지금 부르는 줄을 표시하고, 재생 중에는 그 줄이
   // 보이게 가사 영역 안에서만 스크롤한다(페이지·재생은 그대로).
-  // 가사 출처 음원과 실제 재생 음원의 길이가 다르면(공식 MV
-  // 인트로 등) 줄 시각을 길이 비율로 보정한다. 수동 오프셋
-  // 버튼줄은 v48에서 제거해 저장된 값도 쓰지 않는다(항상 0).
+  // 길이 차이는 lyricTiming이 보정하고(비율·v51 끝 기준 역산·
+  // affine), 그 위에 v52 수동 오프셋(「여기부터흐르기」)이
+  // 추가로 얹힌다. ±0.5초 오프셋 버튼줄은 v48대로 없다.
   const lyricsData =
     lyrics && lyrics.key === lyricsKey ? lyrics.data : null;
-  const actualDur = progress.dur;
+  const actualDur = speaking ? 0 : progress.dur;
   const sourceDur = lyricsData?.sourceDurationSec ?? null;
-  const lyricTimeScale =
-    actualDur > 60 &&
-    sourceDur &&
-    sourceDur > 60 &&
-    Math.abs(actualDur - sourceDur) > 2 &&
-    actualDur / sourceDur >= 0.92 &&
-    actualDur / sourceDur <= 1.08
-      ? actualDur / sourceDur
-      : 1;
-  let liveLyricIdx = -1;
-  if (
+  const timing = lyricTiming(lyricsData?.lines ?? [], actualDur, sourceDur);
+  // 수동 오프셋은 잡아 둔 그 곡이 지금 곡일 때만 적용한다.
+  const manualOffsetSec =
+    lyricsManualOffset &&
+    lyricsManualOffset.key === lyricsKey &&
+    lyricsIsCurrentSong
+      ? lyricsManualOffset.sec
+      : 0;
+  // 줄의 표시 시각 = 기존 보정 시각 + 수동 오프셋. 현재 줄
+  // 계산·인트로 표시·자동 스크롤이 모두 이 타임라인을 따른다.
+  const lyricDisplayAt = (t: number) => timing.map(t) + manualOffsetSec;
+  const lyricSyncPos = playing
+    ? lyricPos
+    : Math.max(lyricPos, progress.cur);
+  const lyricSyncAvailable =
     showLyrics &&
     lyricsIsCurrentSong &&
-    lyricsData?.found &&
+    !!lyricsData?.found &&
     !speaking &&
-    (playing || lyricPos > 0)
-  ) {
-    const pos = playing ? lyricPos : Math.max(lyricPos, progress.cur);
+    (playing || lyricPos > 0) &&
+    !timing.unreliable;
+  let liveLyricIdx = -1;
+  let firstTimedLyricIdx = -1;
+  let firstTimedLyricAt: number | null = null;
+  if (lyricsData?.found) {
     lyricsData.lines.forEach((line, i) => {
-      if (
-        line.t !== null &&
-        line.t * lyricTimeScale <= pos + 0.15
-      ) {
+      if (line.t === null || line.text === "") return;
+      if (firstTimedLyricIdx < 0) {
+        firstTimedLyricIdx = i;
+        firstTimedLyricAt = lyricDisplayAt(line.t);
+      }
+      // 빈 줄(연 구분) 타임스탬프는 현재 줄로 삼지 않는다.
+      // 빈 줄이 활성이 되면 색칠이 사라져 흐르기가 멈춘 것처럼
+      // 보이므로, 다음 가사가 나올 때까지 직전 줄을 유지한다.
+      if (lyricSyncAvailable && lyricDisplayAt(line.t) <= lyricSyncPos + 0.15) {
         liveLyricIdx = i;
       }
     });
   }
+  // 첫 줄 이전 인트로 구간. 강조 줄이 없다고 멈춘 게 아니라는
+  // 걸 보이게 첫 줄을 예고 강조하고 남은 시간을 표시한다.
+  const lyricInIntro =
+    lyricSyncAvailable &&
+    liveLyricIdx < 0 &&
+    firstTimedLyricAt !== null &&
+    lyricSyncPos < firstTimedLyricAt - 0.15;
+  const lyricIntroRemainingSec =
+    lyricInIntro && firstTimedLyricAt !== null
+      ? Math.max(0, firstTimedLyricAt - lyricSyncPos)
+      : 0;
   // 화면에 표시할 현재 줄. 흐르기 stop 중에는 stop 순간의 줄에
   // 얼려 둬서 강조가 계속 흘러가지 않게 한다.
   const activeLyricIdx = lyricsFlowStopped ? lyricsFrozenIdx : liveLyricIdx;
+  const lyricIntroVisible = lyricInIntro && !lyricsFlowStopped;
+  // 패널을 닫으면 흐르기 stop을 풀어 둔다. 백 버튼·Esc·곡 종료·
+  // 멘트 시작으로 닫혀도 다음에 열 때는 흐르기부터 시작한다.
   useEffect(() => {
-    if (!showLyrics || activeLyricIdx < 0) return;
-    // 흐르기 stop 중에는 자동 스크롤하지 않는다(직접 스크롤 유지).
-    if (lyricsFlowStopped || lyricsFlowStoppedRef.current) return;
-    if (Date.now() < lyricsManualUntilRef.current) return;
-    const panel = lyricsScrollRef.current;
-    const active = panel?.querySelector<HTMLElement>(
-      '[data-lyric-active="true"]',
-    );
-    if (!panel || !active) return;
-    const top =
-      active.offsetTop - panel.clientHeight / 2 + active.clientHeight / 2;
-    panel.scrollTo({
-      top: Math.max(0, top),
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
-    });
-    // lyricsFlowStopped를 의존성에 넣어 stop 해제 순간 현재 줄로
-    // 바로 복귀하게 한다(줄이 안 바뀌었어도 스크롤이 실행됨).
-  }, [showLyrics, activeLyricIdx, lyricsFlowStopped]);
-
-  // 흐르기 stop 토글. stop하면 현재 줄을 얼리고 진행 중이던
-  // 부드러운 자동 스크롤을 그 자리에서 끊는다(안 끊으면 stop을
-  // 눌러도 한동안 계속 흘러간다). 재개할 때는 직접 스크롤 임시
-  // 멈춤도 풀어 현재 재생 위치 줄로 즉시 복귀한다. 곡 재생은
-  // 건드리지 않는다.
-  const toggleLyricsFlow = () => {
-    if (lyricsFlowStoppedRef.current) {
+    if (showLyrics) return;
+    lyricsFlowStoppedRef.current = false;
+    setLyricsFlowStopped(false);
+    setLyricsFrozenIdx(-1);
+    lyricsManualUntilRef.current = 0;
+    lyricsScrollInitKeyRef.current = "";
+    lyricsPrevActiveRef.current = -999;
+    lyricsPrevFlowStoppedRef.current = false;
+  }, [showLyrics]);
+  // 패널이 열린 채 지금 곡이 다른 곡으로 바뀌면(직접 재생 등)
+  // 이전 곡에서 눌러 둔 흐르기 stop을 새 곡에 끌고 가지 않는다.
+  const lyricsCurrentKey =
+    showLyrics && lyricsIsCurrentSong ? lyricsKey : "";
+  const lyricsPrevCurrentKeyRef = useRef("");
+  useEffect(() => {
+    const prev = lyricsPrevCurrentKeyRef.current;
+    if (lyricsCurrentKey && prev && prev !== lyricsCurrentKey) {
       lyricsFlowStoppedRef.current = false;
       setLyricsFlowStopped(false);
+      setLyricsFrozenIdx(-1);
       lyricsManualUntilRef.current = 0;
+    }
+    lyricsPrevCurrentKeyRef.current = lyricsCurrentKey;
+  }, [lyricsCurrentKey]);
+  // 수동 오프셋은 지금 곡 재생 동안만 유지한다. 패널을 닫았다
+  // 다시 열어도 같은 곡이면 그대로지만, 곡이 바뀌면(패널이
+  // 닫혀 있어도) 초기화해 다음 곡 싱크에 끌고 가지 않는다.
+  const displaySongKey = displaySong?.title
+    ? `${displaySong.artist}|${displaySong.title}`
+    : "";
+  const lyricsOffsetSongKeyRef = useRef("");
+  useEffect(() => {
+    const prev = lyricsOffsetSongKeyRef.current;
+    if (displaySongKey && prev && prev !== displaySongKey) {
+      setLyricsManualOffset(null);
+    }
+    if (displaySongKey) lyricsOffsetSongKeyRef.current = displaySongKey;
+  }, [displaySongKey]);
+  // 현재 줄 자동 스크롤. 패널을 곡 중간에 열거나 가사·번역이
+  // 도착한 첫 스크롤은 즉시 점프하고, 줄 이동은 부드럽게
+  // 따라간다. 직접 스크롤 임시 멈춤(10초)이 끝나면 같은 줄
+  // 구간이 길어도 그 시점에 현재 줄로 복귀한다.
+  useLayoutEffect(() => {
+    if (!showLyrics) return;
+    // 흐르기 stop 중에는 자동 스크롤하지 않는다(직접 스크롤 유지).
+    if (lyricsFlowStopped || lyricsFlowStoppedRef.current) {
+      lyricsPrevFlowStoppedRef.current = true;
       return;
     }
+    const resumed = lyricsPrevFlowStoppedRef.current;
+    lyricsPrevFlowStoppedRef.current = false;
+    const panel = lyricsScrollRef.current;
+    if (!panel) return;
+    const scrollToActive = (jump: boolean) => {
+      const active = panel.querySelector<HTMLElement>(
+        '[data-lyric-active="true"]',
+      );
+      if (!active) return false;
+      const top = Math.max(
+        0,
+        active.offsetTop - panel.clientHeight / 2 + active.clientHeight / 2,
+      );
+      if (Math.abs(panel.scrollTop - top) < 2) return true;
+      panel.scrollTo({
+        top,
+        behavior:
+          jump ||
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches
+            ? "auto"
+            : "smooth",
+      });
+      return true;
+    };
+    if (activeLyricIdx < 0) {
+      // 인트로·일반 가사·다른 곡 가사는 새로 열 때 맨 위부터.
+      // stop 해제 후 인트로로 복귀할 때도 맨 위로 돌아간다.
+      if (
+        lyricsData?.found &&
+        (lyricsScrollInitKeyRef.current !== lyricsKey || resumed)
+      ) {
+        panel.scrollTop = 0;
+        lyricsScrollInitKeyRef.current = lyricsKey;
+      }
+      lyricsPrevActiveRef.current = -1;
+      return;
+    }
+    const immediate =
+      resumed || lyricsScrollInitKeyRef.current !== lyricsKey;
+    const jump =
+      immediate ||
+      Math.abs(activeLyricIdx - lyricsPrevActiveRef.current) > 1;
+    const manualRemaining = lyricsManualUntilRef.current - Date.now();
+    if (manualRemaining > 0 && !immediate) {
+      const t = window.setTimeout(() => {
+        if (lyricsFlowStoppedRef.current) return;
+        if (Date.now() < lyricsManualUntilRef.current) return;
+        const active = panel.querySelector<HTMLElement>(
+          '[data-lyric-active="true"]',
+        );
+        if (!active) return;
+        const top = Math.max(
+          0,
+          active.offsetTop -
+            panel.clientHeight / 2 +
+            active.clientHeight / 2,
+        );
+        scrollToActive(Math.abs(panel.scrollTop - top) > panel.clientHeight);
+      }, manualRemaining + 50);
+      return () => window.clearTimeout(t);
+    }
+    if (scrollToActive(jump)) {
+      lyricsScrollInitKeyRef.current = lyricsKey;
+      lyricsPrevActiveRef.current = activeLyricIdx;
+    }
+    // lyricsData를 의존성에 넣어 번역 도착으로 줄 높이가 바뀌어도
+    // 현재 줄 위치를 다시 맞춘다. lyricIntroVisible은 인트로
+    // 행이 사라지며 생기는 높이 변화까지 반영한다.
+  }, [
+    showLyrics,
+    activeLyricIdx,
+    lyricsFlowStopped,
+    lyricsData,
+    lyricsKey,
+    lyricIntroVisible,
+  ]);
+
+  // 흐르기 stop: 현재 줄을 얼리고 진행 중이던 부드러운 자동
+  // 스크롤을 그 자리에서 끊는다(안 끊으면 stop을 눌러도 한동안
+  // 계속 흘러간다). 인트로 구간(첫 줄 전 예고 강조)에서 stop하면
+  // 동결 줄은 첫 줄로 취급해, 「여기부터흐르기」가 첫 줄 기준
+  // 오프셋을 잡을 수 있게 한다. 곡 재생은 건드리지 않는다.
+  const stopLyricsFlow = () => {
     lyricsFlowStoppedRef.current = true;
-    setLyricsFrozenIdx(liveLyricIdx);
+    setLyricsFrozenIdx(
+      liveLyricIdx >= 0
+        ? liveLyricIdx
+        : lyricInIntro
+          ? firstTimedLyricIdx
+          : -1,
+    );
     setLyricsFlowStopped(true);
     const panel = lyricsScrollRef.current;
     if (panel) panel.scrollTo({ top: panel.scrollTop, behavior: "auto" });
+  };
+
+  // stop 상태의 「흐르기」: 기존 재개 그대로. 수동 오프셋을
+  // 0으로 되돌리고 실제 재생 시간에 맞는 현재 줄로 즉시
+  // 이동·강조해 자동 스크롤을 재개한다. 직접 스크롤 임시
+  // 멈춤도 함께 푼다.
+  const resumeLyricsFlow = () => {
+    setLyricsManualOffset(null);
+    lyricsFlowStoppedRef.current = false;
+    setLyricsFlowStopped(false);
+    lyricsManualUntilRef.current = 0;
+    if (lyricsIsCurrentSong) setLyricPos(localSongPositionSec());
+  };
+
+  // stop 상태의 「여기부터흐르기」: 멈춰 있던 동결 줄을 지금 이
+  // 순간의 현재 줄로 삼아 싱크를 맞추는 수동 보정. 총 오프셋을
+  // (재개 시점 currentTime - 동결 줄의 기존 보정 표시 시각)으로
+  // 새로 잡으므로, 이미 오프셋이 걸려 있어도 누적 오차 없이
+  // 재보정되고 위치가 시간 맞춰 점프하지 않고 동결 줄에서
+  // 그대로 이어서 흐른다. 이후 줄들은 원본 간격 그대로 오프셋
+  // 만큼 이동한 시각에 강조된다. 싱크 없는 일반 가사(줄 시각
+  // 없음·길이 크게 다른 버전)에서는 오프셋 없이 그냥 재개한다.
+  const resumeLyricsFlowFromHere = () => {
+    const frozenIdx =
+      lyricsFrozenIdx >= 0 ? lyricsFrozenIdx : firstTimedLyricIdx;
+    const line =
+      frozenIdx >= 0 ? lyricsData?.lines[frozenIdx] : undefined;
+    if (
+      lyricsIsCurrentSong &&
+      !speaking &&
+      !timing.unreliable &&
+      line &&
+      line.t !== null &&
+      line.text !== ""
+    ) {
+      const now = localSongPositionSec();
+      setLyricsManualOffset({
+        key: lyricsKey,
+        sec: now - timing.map(line.t),
+      });
+      setLyricPos(now);
+    } else if (lyricsManualOffset?.key === lyricsKey) {
+      // 싱크 없는 가사에서는 이 곡에 걸린 오프셋을 남기지 않는다.
+      setLyricsManualOffset(null);
+    }
+    lyricsFlowStoppedRef.current = false;
+    setLyricsFlowStopped(false);
+    lyricsManualUntilRef.current = 0;
   };
 
   // 피드 곡 행 가사 버튼(저장 버튼 왼쪽): 같은 곡을 다시 누르면
@@ -3809,11 +4742,45 @@ export function App() {
     setLyricsFlowStopped(false);
     setLyricsFrozenIdx(-1);
     lyricsManualUntilRef.current = 0;
+    lyricsScrollInitKeyRef.current = "";
+    lyricsPrevActiveRef.current = -999;
+    lyricsPrevFlowStoppedRef.current = false;
+    // 곡 중간에 열면 첫 렌더부터 현재 위치·캐시 가사로 시작해
+    // 맨 위를 잠깐 보여준 뒤 흘러가는 일이 없게 한다.
+    const key = `${artist}|${title}`;
+    const isCurrent =
+      !!displaySong &&
+      displaySong.title === title &&
+      displaySong.artist === artist;
+    if (isCurrent) setLyricPos(localSongPositionSec());
+    const cached = lyricsCacheRef.current.get(key);
+    const durationSec =
+      isCurrent && !speaking && progress.dur > 60
+        ? Math.round(progress.dur)
+        : null;
+    if (cached && lyricsCacheUsable(key, cached, durationSec)) {
+      setLyrics({ key, data: cached });
+      setLyricsLoading(false);
+    }
     openLyrics();
   };
 
   const togglePlayPause = async () => {
     unlockAudio();
+    // 방송을 여는 중(첫 멘트 생성)이나 곡 종료 뒤 다음 멘트를
+    // 만드는 중에 재생/커버를 누르면, 마지막 곡 직접 재생으로
+    // 새어 준비 중이던 멘트가 취소되고 노래부터 나왔다.
+    // 멘트 준비 중에는 그 조작을 받지 않고 기다리게 한다.
+    if (
+      broadcastingRef.current &&
+      busy &&
+      !liveRef.current.playing &&
+      phaseRef.current !== "ment" &&
+      phaseRef.current !== "paused"
+    ) {
+      setNotice("DJ가 멘트를 준비하는 중이에요. 잠시만 기다려주세요.");
+      return;
+    }
     if (phaseRef.current === "ment") {
       // 멘트 중 일시정지는 멘트 자체를 멈춘다. 곡으로 넘어가지
       // 않고, 다시 누르면 멈춘 위치부터 멘트가 이어진다.
@@ -3838,6 +4805,8 @@ export function App() {
     if (phaseRef.current === "paused") {
       userPausedRef.current = false;
       phaseRef.current = "song";
+      // 일시정지 중 채널 전환 안내가 재생 중에도 남지 않게 지운다.
+      setNotice("");
       if (previewModeRef.current && songAudioRef.current) {
         songAudioRef.current.muted = false;
         void songAudioRef.current.play().catch(() => setNeedSoundTap(true));
@@ -3850,6 +4819,57 @@ export function App() {
     }
     if (!displaySong?.videoId && !displaySong?.previewUrl) return;
     playDirectSong(displaySong, showVideoRef.current);
+  };
+
+  // 설정의 화면 보기↔소리만 듣기. 어느 구간에서 눌러도 실제로
+  // 동작해야 한다.
+  // - 곡 재생 중: 위치 그대로 채널만 바꾼다.
+  // - 일시정지 중: 멈춘 위치에 새 채널을 걸어만 두고, 재생을
+  //   누르면 그 채널로 이어진다(멈춰 둔 곡이 저절로 울리지 않음).
+  // - 멘트 중: 멘트를 끊지 않고, 멘트 뒤 곡부터 새 모드로 나온다.
+  // - 대기 중: 모드만 잡아 두고 안내한다. 재생/방송 시작을
+  //   누르면 그 모드로 나온다(설정 토글이 방송을 열지는 않음).
+  // 다음 곡·다음 멘트 뒤 곡은 showVideoRef를 보고 채널을 고르므로
+  // 곡이 바뀌어도 고른 모드가 유지된다.
+  const toggleVideoMode = () => {
+    const next = !showVideoRef.current;
+    unlockAudio();
+    closeSettings();
+    setShowVideo(next);
+    showVideoRef.current = next;
+    const phase = phaseRef.current;
+    const song = currentSongRef.current;
+    if ((phase === "song" || phase === "paused") && song) {
+      playSong(song, next, {
+        startAtSec: Math.max(0, localSongPositionSec()),
+        fullWaitMs: 0,
+        startPaused: phase === "paused",
+        channelSwitch: true,
+      });
+      if (next && !song.videoId) {
+        setNotice("이 곡은 영상이 없어 소리만 나와요. 다음 곡부터 영상으로 나와요.");
+      } else if (phase === "paused") {
+        setNotice(
+          next
+            ? "일시정지 중이에요. 재생을 누르면 영상이 이어져요."
+            : "일시정지 중이에요. 재생을 누르면 소리만 이어져요.",
+        );
+      }
+      return;
+    }
+    if (phase === "ment") {
+      setNotice(
+        next
+          ? "멘트가 끝나면 곡이 영상으로 나와요."
+          : "멘트가 끝나면 곡은 소리만 나와요.",
+      );
+      return;
+    }
+    setNotice(
+      next
+        ? "화면 보기 모드예요. 재생이나 방송 시작을 누르면 영상으로 나와요."
+        : "소리만 듣기 모드예요. 재생이나 방송 시작을 누르면 소리만 나와요.",
+    );
   };
 
   const previewVoice = async () => {
@@ -3968,6 +4988,8 @@ export function App() {
             segmentType: m.segmentType,
             corner: m.corner,
             genre: null,
+            topicKey: null,
+            topicSummary: null,
             playSong: !!m.songTitle,
           },
           { forceMent: true },
@@ -4007,7 +5029,14 @@ export function App() {
     // 재시도를 멱등하게 받아 처리 중 답장에 붙거나 완성된 답장을
     // 그대로 돌려주므로, 같은 requestId로 다시 확인해 답장을
     // 버리지 않는다.
-    mutationFn: async (vars: { text: string; requestId: string }) => {
+    mutationFn: async (vars: {
+      text: string;
+      requestId: string;
+      // 전송 시점 상태. PD 처리 중에 방송을 직접 켜고 껐으면
+      // 자동 시작이 그 최신 의도를 덮지 않게 비교한다.
+      wasBroadcasting: boolean;
+      intentSeqAtSend: number;
+    }) => {
       let lastError: unknown = null;
       for (let attempt = 0; attempt < 4; attempt++) {
         try {
@@ -4022,7 +5051,7 @@ export function App() {
             genre: liveRef.current.genre,
             mentLength: liveRef.current.mentLength,
             topic: liveRef.current.topic,
-            broadcasting: broadcastingRef.current,
+            broadcasting: vars.wasBroadcasting,
             currentSongTitle: currentSongRef.current?.title ?? null,
             currentSongArtist: currentSongRef.current?.artist ?? null,
             // 직전 멘트 본문. 퀴즈 출제 직후 기록에 오르기 전
@@ -4047,7 +5076,7 @@ export function App() {
         ? lastError
         : new Error("메시지를 보내지 못했어요.");
     },
-    onSuccess: async (result) => {
+    onSuccess: async (result, vars) => {
       // 뒤에 대기 중인 채팅이 있으면 PD 처리가 아직 이어지므로
       // 채팅 대기 상태를 풀지 않고 다음 멘트 준비도 깨우지 않는다.
       const moreQueued = chatQueueCountRef.current > 1;
@@ -4074,10 +5103,20 @@ export function App() {
       setTopicState(result.topic);
       liveRef.current.topic = result.topic;
       setNotice("");
+      // 대기 중 신청곡·주제·분위기 요청은 요청 반영+방송 시작을
+      // 한 번에 한다. 전송 뒤 사용자가 직접 방송을 켜고 껐으면
+      // (intentSeq 변화) 그 최신 의도를 덮지 않는다. 방송 시작은
+      // 멘트 생성·재생까지 길어 채팅 큐를 막지 않게 기다리지 않는다.
+      const shouldAutoStart =
+        result.autoStart &&
+        !vars.wasBroadcasting &&
+        !broadcastingRef.current &&
+        intentSeqRef.current === vars.intentSeqAtSend;
+      if (shouldAutoStart) void startBroadcast();
       await invalidate();
       // 곡 재생 중이면 다음 멘트 준비를 곧바로 다시 깨운다.
       // (안전망 인터벌도 있지만 접수곡 준비를 늦추지 않는다.)
-      if (!moreQueued) startPrefetch(true);
+      if (!moreQueued && !shouldAutoStart) startPrefetch(true);
     },
     onError: () => {
       if (chatQueueCountRef.current <= 1) chatPendingRef.current = false;
@@ -4093,6 +5132,8 @@ export function App() {
     const text = chatText.trim();
     if (!text) return;
     unlockAudio();
+    const wasBroadcasting = broadcastingRef.current;
+    const intentSeqAtSend = intentSeqRef.current;
     const requestId = `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
     // 순서 보장: 내가 쓴 글을 피드에 먼저 표시한다. 서버 액션
     // 호출과 "PD가 읽고 있어요…" 표시는 말풍선이 실제로 화면에
@@ -4137,7 +5178,12 @@ export function App() {
       setPdReading(true);
       try {
         await ensureCriteria();
-        await chatMutation.mutateAsync({ text, requestId });
+        await chatMutation.mutateAsync({
+          text,
+          requestId,
+          wasBroadcasting,
+          intentSeqAtSend,
+        });
       } catch {
         // 오류 표시는 chatMutation.onError가 맡고, 내 글
         // 말풍선은 화면에 남는다.
@@ -4156,11 +5202,38 @@ export function App() {
   const saveMutation = useMutation({
     mutationFn: (song: { title: string; artist: string; videoId: string }) =>
       api.toggleSaveSong(song),
-    onSuccess: ({ saved }) => {
-      invalidate();
-      setNotice(saved ? "💾 저장 목록에 넣었어요." : "저장 목록에서 뺐어요.");
+    onMutate: (song) => {
+      const next = !isSavedSong(song);
+      setSavedOverrides((prev) => ({
+        ...prev,
+        [savedSongKey(song.artist, song.title)]: next,
+        [`vid:${song.videoId}`]: next,
+      }));
     },
-    onError: () => setNotice("저장하지 못했어요."),
+    onSuccess: async ({ saved }, song) => {
+      setSavedOverrides((prev) => ({
+        ...prev,
+        [savedSongKey(song.artist, song.title)]: saved,
+        [`vid:${song.videoId}`]: saved,
+      }));
+      setNotice(saved ? "💾 저장 목록에 넣었어요." : "저장 목록에서 뺐어요.");
+      await invalidate();
+      setSavedOverrides((prev) => {
+        const next = { ...prev };
+        delete next[savedSongKey(song.artist, song.title)];
+        delete next[`vid:${song.videoId}`];
+        return next;
+      });
+    },
+    onError: (_error, song) => {
+      setSavedOverrides((prev) => {
+        const next = { ...prev };
+        delete next[savedSongKey(song.artist, song.title)];
+        delete next[`vid:${song.videoId}`];
+        return next;
+      });
+      setNotice("저장하지 못했어요.");
+    },
   });
 
   const addTasteMutation = useMutation({
@@ -4405,7 +5478,7 @@ export function App() {
                 ? "다음 곡 준비 중… 현재 곡은 계속 재생돼요"
                 : broadcasting
                   ? `방송 중${nextMentState ? ` · 다음 멘트 ${nextMentState}` : ""}`
-                  : "방송 시작을 누르면 멘트와 곡이 이어져요")}
+                  : "방송 시작을 누르거나 채팅으로 신청하면 멘트와 곡이 이어져요")}
         </p>
       </div>
     </header>
@@ -4417,16 +5490,21 @@ export function App() {
     <div className="w-full shrink-0 px-4 pb-1.5">{playerControls}</div>
   );
 
+  // 화면 보기 모드라도 실제 영상이 걸린 동안만 큰 영상 틀을 쓴다.
+  // 대기·멘트 중에는 임베드가 없어, 모드만 켜졌다고 검은 박스가
+  // 뜨지 않고 평소 커버 모습 그대로 보인다.
+  const showVideoFrame = showVideo && !!embed;
+
   // 지금 곡 (작은 플레이어 + 곡 정보)
   const playerEl = (
     <section className="w-full shrink-0 px-4 pb-1.5">
       <div className="rounded-[var(--radius)] bg-[var(--surface)] p-2.5 shadow-sm">
-        <div className={showVideo ? "" : isStudio ? "flex gap-3 lg:flex-col" : "flex gap-3"}>
+        <div className={showVideoFrame ? "" : isStudio ? "flex gap-3 lg:flex-col" : "flex gap-3"}>
           {/* 유튜브 임베드는 최소 200x200 뷰포트가 필요하다. 이보다
               작으면 자동재생·스크립트 재생이 막혀 검은 화면에서 멈춘다. */}
           <div
             className={`relative shrink-0 overflow-hidden rounded-lg bg-black ${
-              showVideo
+              showVideoFrame
                 ? "mx-auto aspect-video min-h-[200px] w-full max-w-[400px]"
                 : embed
                   ? "h-[200px] w-[200px] lg:mx-auto"
@@ -4442,7 +5520,7 @@ export function App() {
                 key={embed.nonce}
                 ref={iframeRef}
                 title="곡 플레이어"
-                src={`https://www.youtube.com/embed/${embed.id}?autoplay=1&mute=1&playsinline=1&rel=0&enablejsapi=1&modestbranding=1&start=${embed.startSec}${EMBED_ORIGIN ? `&origin=${encodeURIComponent(EMBED_ORIGIN)}` : ""}`}
+                src={`https://www.youtube.com/embed/${embed.id}?autoplay=${embed.autoplay === false ? 0 : 1}&mute=1&playsinline=1&rel=0&enablejsapi=1&modestbranding=1&start=${embed.startSec}${EMBED_ORIGIN ? `&origin=${encodeURIComponent(EMBED_ORIGIN)}` : ""}`}
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
                 referrerPolicy="strict-origin-when-cross-origin"
                 onLoad={handshake}
@@ -4485,14 +5563,14 @@ export function App() {
               />
             )}
           </div>
-          {!showVideo && (
+          {!showVideoFrame && (
             <div className="flex min-w-0 flex-1 flex-col justify-center">
               {songInfo}
               {soundTapButton}
             </div>
           )}
         </div>
-        {showVideo && (
+        {showVideoFrame && (
           <>
             <div className="mt-2 flex">{songInfo}</div>
             {soundTapButton}
@@ -4645,7 +5723,7 @@ export function App() {
             <br />
             채팅에 글을 쓰면 PD가 읽고 답해요.
             <br />
-            신청곡·주제는 다음 멘트부터 반영돼요.
+            신청곡·주제를 말하면 방송이 바로 시작돼요.
           </p>
         </div>
       ) : (
@@ -4682,14 +5760,29 @@ export function App() {
                         🎧 신청곡 접수 · 다음 멘트에 이어져요
                       </p>
                     )}
+                    {m.segmentType === "pd-request-start" && (
+                      <p className="mt-1.5 inline-block rounded-full bg-[var(--warm-soft)] px-2 py-0.5 text-[11px] font-bold">
+                        🎧 신청곡 접수 · 방송 시작해 첫 멘트에 이어져요
+                      </p>
+                    )}
                     {m.segmentType === "pd-topic" && (
                       <p className="mt-1.5 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
                         🎯 주제 반영 · 다음 멘트부터
                       </p>
                     )}
+                    {m.segmentType === "pd-topic-start" && (
+                      <p className="mt-1.5 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
+                        🎯 주제 반영 · 방송 시작해 첫 멘트부터
+                      </p>
+                    )}
                     {m.segmentType === "pd-topic-clear" && (
                       <p className="mt-1.5 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
                         🎯 주제 해제 · 다음 멘트부터
+                      </p>
+                    )}
+                    {m.segmentType === "pd-topic-clear-start" && (
+                      <p className="mt-1.5 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
+                        🎯 주제 해제 · 방송 시작해 첫 멘트부터
                       </p>
                     )}
                   </div>
@@ -4795,10 +5888,19 @@ export function App() {
                         <button
                           type="button"
                           aria-label={
-                            savedIds.has(m.videoId)
+                            isSavedSong({
+                              title: m.songTitle,
+                              artist: m.songArtist ?? "",
+                              videoId: m.videoId,
+                            })
                               ? `${m.songTitle} 저장 취소`
                               : `${m.songTitle} 이 노래 저장`
                           }
+                          aria-pressed={isSavedSong({
+                            title: m.songTitle,
+                            artist: m.songArtist ?? "",
+                            videoId: m.videoId,
+                          })}
                           onClick={() =>
                             saveMutation.mutate({
                               title: m.songTitle as string,
@@ -4808,7 +5910,13 @@ export function App() {
                           }
                           className="shrink-0 rounded-full bg-[var(--surface)] px-2.5 py-1 text-xs font-medium whitespace-nowrap"
                         >
-                          {savedIds.has(m.videoId) ? "💾 저장됨" : "💾 저장"}
+                          {isSavedSong({
+                            title: m.songTitle,
+                            artist: m.songArtist ?? "",
+                            videoId: m.videoId,
+                          })
+                            ? "💾 저장됨"
+                            : "💾 저장"}
                         </button>
                       )}
                     </div>
@@ -4850,31 +5958,53 @@ export function App() {
           ) : null}
         </p>
         {lyricsData?.translated ? (
-          <span className="shrink-0 rounded-full bg-[var(--warm-soft)] px-2 py-0.5 text-[11px] font-bold">
+          <span
+            className={`shrink-0 rounded-full bg-[var(--warm-soft)] px-2 py-0.5 text-[11px] font-bold ${
+              // stop 상태 두 옵션 버튼이 모바일 헤더를 넘치지
+              // 않게 번역 배지는 좁은 화면에서만 접는다.
+              lyricsFlowStopped ? "max-sm:hidden" : ""
+            }`}
+          >
             원문 + 한국어 번역
           </span>
         ) : lyricsData?.needsTranslation ? (
-          <span className="shrink-0 rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">
+          <span
+            className={`shrink-0 rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)] ${
+              lyricsFlowStopped ? "max-sm:hidden" : ""
+            }`}
+          >
             한국어로 번역 중…
           </span>
         ) : null}
-        <button
-          type="button"
-          aria-label={
-            lyricsFlowStopped
-              ? "가사 흐르기 다시 켜기"
-              : "가사 흐르기 멈추기"
-          }
-          aria-pressed={lyricsFlowStopped}
-          onClick={toggleLyricsFlow}
-          className={`shrink-0 rounded-full px-3 py-1 text-xs font-bold ${
-            lyricsFlowStopped
-              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-              : "bg-[var(--surface-alt)]"
-          }`}
-        >
-          {lyricsFlowStopped ? "▶ 흐르기" : "⏸ 흐르기 stop"}
-        </button>
+        {lyricsFlowStopped ? (
+          <>
+            <button
+              type="button"
+              aria-label="흐르기"
+              onClick={resumeLyricsFlow}
+              className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-bold whitespace-nowrap text-[var(--accent)] sm:px-3"
+            >
+              흐르기
+            </button>
+            <button
+              type="button"
+              aria-label="여기부터흐르기"
+              onClick={resumeLyricsFlowFromHere}
+              className="shrink-0 rounded-full bg-[var(--accent)] px-2.5 py-1 text-xs font-bold whitespace-nowrap text-[var(--on-accent)] sm:px-3"
+            >
+              여기부터흐르기
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            aria-label="가사 흐르기 멈추기"
+            onClick={stopLyricsFlow}
+            className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-xs font-bold whitespace-nowrap"
+          >
+            ⏸ 흐르기 stop
+          </button>
+        )}
         <button
           type="button"
           aria-label="가사 닫기"
@@ -4884,6 +6014,23 @@ export function App() {
           ✕ 닫기
         </button>
       </div>
+      {lyricsData?.found &&
+      lyricsIsCurrentSong &&
+      firstTimedLyricIdx >= 0 &&
+      timing.mismatchSec !== null &&
+      (timing.endAligned || timing.mismatchSec > 10) ? (
+        <p
+          className={`shrink-0 px-4 pb-1 text-[11px] text-[var(--dim)] ${
+            isStudio ? "lg:mx-auto lg:w-full lg:max-w-[760px] lg:px-6" : ""
+          }`}
+        >
+          {timing.endAligned
+            ? "길이 차이는 곡 끝 기준으로 맞춰 따라가요."
+            : timing.unreliable
+              ? "길이가 크게 다른 버전의 가사라 싱크 없이 보여줘요."
+              : "다른 길이 버전의 가사라 싱크가 조금 어긋날 수 있어요."}
+        </p>
+      ) : null}
       <div
         ref={lyricsScrollRef}
         onWheel={() => {
@@ -4909,6 +6056,8 @@ export function App() {
                 aria-label="가사 다시 불러오기"
                 onClick={() => {
                   lyricsCacheRef.current.delete(lyricsKey);
+                  lyricsDurationAttemptRef.current.delete(lyricsKey);
+                  lyricsWarmedRef.current.delete(lyricsKey);
                   setLyricsRetry((v) => v + 1);
                 }}
                 className="mt-3 rounded-full bg-[var(--accent-soft)] px-4 py-2 text-[13px] font-bold"
@@ -4924,6 +6073,18 @@ export function App() {
             </p>
           ) : lyricsData ? (
             <>
+              {lyricIntroVisible && lyricIntroRemainingSec > 1 ? (
+                <p
+                  data-lyric-intro="true"
+                  className="flex items-center gap-2 pb-2 text-[12px] font-bold text-[var(--accent)]"
+                >
+                  <span
+                    aria-hidden
+                    className="onair-dot inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--accent)]"
+                  />
+                  인트로 · 첫 가사까지 {fmt(Math.ceil(lyricIntroRemainingSec))}
+                </p>
+              ) : null}
               <div>
                 {lyricsData.lines.map((line, i) => {
                   if (line.text === "") {
@@ -4937,13 +6098,22 @@ export function App() {
                       ? line.translation
                       : null;
                   const active = i === activeLyricIdx;
+                  const preview =
+                    lyricIntroVisible && i === firstTimedLyricIdx;
                   return (
                     <div
                       key={i}
                       data-lyric-active={active ? "true" : undefined}
+                      data-lyric-preview={preview ? "true" : undefined}
                       className={`-mx-2 rounded-lg px-2 whitespace-pre-wrap ${
                         translation ? "py-1" : ""
-                      } ${active ? "bg-[var(--accent-soft)]" : ""}`}
+                      } ${
+                        active
+                          ? "bg-[var(--accent-soft)]"
+                          : preview
+                            ? "bg-[var(--surface-alt)]"
+                            : ""
+                      }`}
                     >
                       <p
                         className={`text-[15px] ${
@@ -4951,7 +6121,9 @@ export function App() {
                         } ${
                           active
                             ? "font-bold text-[var(--accent)]"
-                            : ""
+                            : preview
+                              ? "font-medium text-[var(--accent)]"
+                              : ""
                         }`}
                       >
                         {line.text}
@@ -4959,7 +6131,7 @@ export function App() {
                       {translation ? (
                         <p
                           className={`mt-0.5 text-[13px] leading-[1.45] ${
-                            active
+                            active || preview
                               ? "font-medium text-[var(--accent)]"
                               : "text-[var(--dim)]"
                           }`}
@@ -5039,7 +6211,7 @@ export function App() {
     {/* 목소리·방송 종류 설정 팝업 (모바일은 하단 시트) */}
     {showSettings && (
       <div
-        className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4"
+        className="fixed inset-0 z-50 flex items-end justify-center px-2 pb-2 sm:items-center sm:p-4"
         style={
           keyboardInset > 0 ? { paddingBottom: keyboardInset } : undefined
         }
@@ -5056,18 +6228,32 @@ export function App() {
           aria-modal="true"
           aria-label="방송 설정"
           tabIndex={-1}
-          className="relative max-h-[85dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-3xl bg-[var(--surface)] px-5 pt-4 pb-safe shadow-xl outline-none [overflow-anchor:none] sm:max-h-[calc(100dvh-2rem)] sm:rounded-3xl"
+          className="relative max-h-[82dvh] w-full max-w-[400px] overflow-y-auto overscroll-contain rounded-3xl bg-[var(--surface)] px-5 pb-safe shadow-xl outline-none [overflow-anchor:none] sm:max-h-[min(88dvh,760px)]"
         >
-          <div className="flex items-center justify-between">
-            <p className="text-[15px] font-bold">방송 설정</p>
-            <button
-              type="button"
-              aria-label="설정 팝업 닫기"
-              onClick={closeSettings}
-              className="rounded-full bg-[var(--surface-alt)] px-3 py-1 text-xs font-bold"
+          {/* 제목·닫기·브라우저 열기는 스크롤해도 항상 보이게 고정한다.
+              패널이 뒤 UI를 덜 가리도록 폭 400px·높이 캡을 두고
+              나머지는 패널 안에서만 스크롤한다. */}
+          <div className="sticky top-0 z-10 -mx-5 bg-[var(--surface)] px-5 pt-4 pb-3">
+            <div className="flex items-center justify-between">
+              <p className="text-[15px] font-bold">방송 설정</p>
+              <button
+                type="button"
+                aria-label="설정 팝업 닫기"
+                onClick={closeSettings}
+                className="rounded-full bg-[var(--surface-alt)] px-3 py-1 text-xs font-bold"
+              >
+                ✕ 닫기
+              </button>
+            </div>
+            <a
+              href="https://muse.ai/library/artifacts/saebyeog-dj-radio"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="라디오 브라우저로 열기"
+              className="btn-depth mt-3 flex w-full items-center justify-center rounded-full bg-[var(--accent)] px-3 py-2.5 text-[13px] font-bold text-[var(--on-accent)]"
             >
-              ✕ 닫기
-            </button>
+              🌐 라디오 브라우저로 열기
+            </a>
           </div>
 
           <p className="mt-4 text-[13px] font-bold">🎙️ DJ 목소리</p>
@@ -5388,20 +6574,8 @@ export function App() {
             <button
               type="button"
               aria-label={showVideo ? "소리만 듣기" : "화면 보기"}
-              onClick={() => {
-                const next = !showVideo;
-                setShowVideo(next);
-                showVideoRef.current = next;
-                unlockAudio();
-                closeSettings();
-                if (broadcastingRef.current && phaseRef.current === "song" && currentSongRef.current) {
-                  // 채널만 바꾸고 위치는 그대로 이어 튼다.
-                  playSong(currentSongRef.current, next, {
-                    startAtSec: Math.max(0, localSongPositionSec()),
-                    fullWaitMs: 0,
-                  });
-                }
-              }}
+              aria-pressed={showVideo}
+              onClick={toggleVideoMode}
               className="rounded-full bg-[var(--surface-alt)] px-3 py-2 text-[13px] font-medium"
             >
               {showVideo ? "🎧 소리만 듣기" : "📺 화면 보기"}
@@ -5410,10 +6584,11 @@ export function App() {
               <button
                 type="button"
                 aria-label={
-                  savedIds.has(displaySong.videoId)
+                  isSavedSong(displaySong)
                     ? "이 노래 저장 취소"
                     : "이 노래 저장"
                 }
+                aria-pressed={isSavedSong(displaySong)}
                 onClick={() =>
                   saveMutation.mutate({
                     title: displaySong.title,
@@ -5423,7 +6598,7 @@ export function App() {
                 }
                 className="rounded-full bg-[var(--surface-alt)] px-3 py-2 text-[13px] font-medium"
               >
-                {savedIds.has(displaySong.videoId) ? "💾 저장됨" : "💾 이 노래 저장"}
+                {isSavedSong(displaySong) ? "💾 저장됨" : "💾 이 노래 저장"}
               </button>
             )}
             <button

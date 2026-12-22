@@ -92,8 +92,23 @@
   }
 }
 
+/* 글자 크기 고정: 라디오의 모든 글자는 고정 px인데, 루트 크기와
+   text-size-adjust를 안 박아두면 브라우저·인앱 WebView가 진입
+   경로(탭 복원·앱 복귀 등)에 따라 글자를 자동 확대해 크게
+   보이다가 새로고침하면 원래 크기로 돌아오는 일이 생긴다.
+   루트를 16px(100%)로 고정하고 자동 확대를 꺼서 항상 같은
+   크기로 보이게 한다. Tailwind preflight의 -webkit- 접두 규칙만
+   으로는 표준 속성만 보는 브라우저를 못 막아 둘 다 적는다. */
+html {
+  font-size: 16px;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 body {
   font-size: 14px;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   font-family:
     -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic",
     "Apple SD Gothic Neo", sans-serif;

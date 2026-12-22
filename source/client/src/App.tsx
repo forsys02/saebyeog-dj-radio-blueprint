@@ -438,7 +438,7 @@ export function App() {
   // 제작자 초대코드 복사. 인앱 WebView에서 Clipboard API가 막힐 수
   // 있어 임시 textarea + execCommand 폴백까지 둔다.
   const copyInviteCode = async () => {
-    const code = "YOUR-CODE";
+    const code = "TGT4YH";
     let copied = false;
     try {
       await navigator.clipboard.writeText(code);
@@ -6731,12 +6731,12 @@ export function App() {
             </p>
             <button
               type="button"
-              aria-label="초대코드 YOUR-CODE 복사하기"
+              aria-label="초대코드 TGT4YH 복사하기"
               onClick={() => void copyInviteCode()}
               className="mt-3 w-full rounded-2xl bg-[var(--surface)] px-3 py-3"
             >
               <span className="block text-lg font-bold tracking-[0.35em]">
-                YOUR-CODE
+                TGT4YH
               </span>
               <span
                 aria-live="polite"

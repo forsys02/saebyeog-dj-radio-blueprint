@@ -170,6 +170,18 @@ function localTimeLabel(): string {
   });
 }
 
+// 멘트 음성 최소 길이 검사 기준. 화면 멘트의 영어 병기 괄호는
+// 음성으로 읽지 않으므로, 원문 글자 수로 기준을 잡으면 비틀즈처럼
+// 병기가 많은 긴 멘트의 정상 음성까지 잘린 파일로 오판해 곡으로
+// 건너뛸 수 있다. 실제로 읽는 글자 수 기준으로만 본다.
+function expectedMentMinSec(text: string): number {
+  const speechLength = text
+    .replace(/\s*[(\[（【][^()\[\]（）【】]*[A-Za-z][^()\[\]（）【】]*[)\]）】]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim().length;
+  return Math.max(2, speechLength / 14);
+}
+
 function fmt(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "0:00";
   const m = Math.floor(sec / 60);
@@ -544,6 +556,10 @@ export function App() {
   // 멘트가 지금 어느 채널로 나가는지. WebAudio는 AudioContext를
   // suspend해 얼리고, <audio> 폴백은 요소 자체를 pause한다.
   const mentChannelRef = useRef<"webaudio" | "element" | null>(null);
+  // 지금 세대 멘트 재생이 실제로 진행 중인지. 기록 멘트 다시 듣기·
+  // 목소리 미리듣기가 방송 멘트를 끊으면 방송 구간이 그 멘트가
+  // 끝날 때까지 기다렸다가 자기 멘트를 다시 틀게 하는 기준이다.
+  const mentActiveRef = useRef(false);
   // <audio> 폴백 멘트를 일시정지 중에 준비만 해 둔 경우, 재개
   // 순간 실제로 play를 시작하는 콜백.
   const mentPendingBeginRef = useRef<(() => void) | null>(null);
@@ -1711,6 +1727,7 @@ export function App() {
       el.onended = null;
       el.onerror = null;
       el.onloadedmetadata = null;
+      el.oncanplay = null;
       el.removeAttribute("src");
       // src 속성만 지우면 이미 실린 이전 멘트 음원이 요소 안에
       // 그대로 남아(currentSrc·readyState·duration이 옛 값),
@@ -1720,6 +1737,7 @@ export function App() {
     }
     mentResolveRef.current?.();
     mentResolveRef.current = null;
+    mentActiveRef.current = false;
     setSpeaking(false);
   }, [setMentPaused]);
 
@@ -1789,7 +1807,9 @@ export function App() {
   }, [setMentPaused]);
 
   // 반환값: ok(재생됨) | blocked(자동재생 정책에 실제로 막힘) |
-  // failed(음성 로딩·디코딩 등 다른 실패). 막힘 안내 배지는
+  // failed(음성 로딩·디코딩 등 다른 실패) | interrupted(다른 멘트·
+  // 종료·다음곡에 밀려남). interrupted를 ok로 치면 방송 구간이
+  // 멘트를 다 들은 것으로 착각하고 바로 곡으로 넘어간다. 막힘 안내 배지는
   // blocked일 때만 띄운다. 방송 시작 터치로 잠금을 풀어 둔 뒤의
   // 로딩 실패까지 "막혔어요 터치해 주세요"로 알리면, 이미 터치한
   // 청취자에게 엉뚱한 안내가 된다.
@@ -1809,12 +1829,19 @@ export function App() {
         // 위쪽이 음성을 다시 만들어 멘트를 건너뛰지 않게 한다.
         expectedMinSec?: number;
       },
-    ): Promise<"ok" | "blocked" | "failed"> => {
+    ): Promise<"ok" | "blocked" | "failed" | "interrupted"> => {
       stopMentAudio({ keepPause: !!opts?.respectPause });
       // 이 멘트의 세대. 받아 오는 동안 새 멘트/종료가 세대를
       // 올리면 이 호출은 조용히 물러난다(이전 멘트 재재생 방지).
       const gen = mentGenRef.current;
       const stale = () => gen !== mentGenRef.current;
+      const settle = (
+        v: "ok" | "blocked" | "failed" | "interrupted",
+      ): "ok" | "blocked" | "failed" | "interrupted" => {
+        if (!stale()) mentActiveRef.current = false;
+        return v;
+      };
+      mentActiveRef.current = true;
       setSpeaking(true);
       // 일시정지 구간을 빼고 재는 안전 타이머. 멘트를 오래
       // 멈춰 둬도 타이머가 먼저 끝나 곡으로 넘어가지 않는다.
@@ -1868,7 +1895,7 @@ export function App() {
             ctx.resume().catch(() => undefined),
             new Promise((r) => window.setTimeout(r, 1000)),
           ]);
-          if (stale()) return "ok";
+          if (stale()) return "interrupted";
         }
         // AudioContext가 잠겨 있으면 기다리지 않고 곡과 같은
         // <audio> 채널로 바로 넘긴다. 이 채널은 방송 시작 터치로
@@ -1901,7 +1928,7 @@ export function App() {
         // 받아 오는 동안 새 멘트/종료가 끼어들었으면 이 버퍼를
         // 시작하지 않는다. 시작하면 이전 멘트가 새 멘트 위에
         // 겹쳐 새어 나온다.
-        if (stale()) return "ok";
+        if (stale()) return "interrupted";
         // 버퍼를 받는 동안 화면이 꺼졌으면 아직 아무것도 들리지
         // 않았으므로 처음부터 요소 채널로 넘긴다(v45).
         if (
@@ -2036,6 +2063,10 @@ export function App() {
           };
           ctx.onstatechange = stateHandler;
           src.start(ctx.currentTime + leadInSec, 0);
+          if (phaseRef.current === "ment") {
+            // 글자 수 추정치가 아니라 실제 음성 길이를 표시한다.
+            setProgress({ cur: 0, dur: readyBuffer.duration });
+          }
           // 첫 멘트 음성이 실제로 나가는 순간 오프닝 배경음을
           // 접는다. 살짝 먼저 시작해 멘트와 겹쳐 시끄럽지 않게 한다.
           stopIntroPad(1.4, Math.max(0, leadInSec - 0.2));
@@ -2049,6 +2080,7 @@ export function App() {
           const levelData = new Float32Array(analyser.fftSize);
           let heardSignal = false;
           let silentChecks = 0;
+          let progressChecks = 0;
           mentWatchRef.current = window.setInterval(() => {
             // 청취자 일시정지로 suspend한 상태는 멈춤 사고가 아니다.
             if (mentPausedRef.current) {
@@ -2062,6 +2094,17 @@ export function App() {
               return;
             }
             stalledChecks = 0;
+            progressChecks += 1;
+            if (progressChecks >= 4 && phaseRef.current === "ment") {
+              progressChecks = 0;
+              setProgress({
+                cur: Math.min(
+                  readyBuffer.duration,
+                  Math.max(0, ctx.currentTime - startCtxTime - leadInSec),
+                ),
+                dur: readyBuffer.duration,
+              });
+            }
             if (!heardSignal && mentVolumeRef.current >= 0.02) {
               try {
                 analyser.getFloatTimeDomainData(levelData);
@@ -2087,11 +2130,11 @@ export function App() {
           setSpeaking(false);
           mentChannelRef.current = null;
         }
-        return "ok";
+        return settle("ok");
       } catch (err) {
         // 새 멘트/종료에 밀려난 세대면 요소 폴백으로 이전 멘트를
         // 다시 틀지 않고 조용히 물러난다.
-        if (stale()) return "ok";
+        if (stale()) return "interrupted";
         // 파일 자체가 잘렸거나 무음이면 요소 채널로 같은
         // 파일을 틀어 봐야 멘트가 나오지 않는다. 바로 실패로
         // 돌려 위쪽이 음성을 다시 만들게 한다.
@@ -2102,7 +2145,7 @@ export function App() {
         ) {
           setSpeaking(false);
           mentChannelRef.current = null;
-          return "failed";
+          return settle("failed");
         }
         // WebAudio가 안 되면 일반 오디오 요소로 한 번 더 시도한다.
         try {
@@ -2111,19 +2154,24 @@ export function App() {
           // WebAudio가 멈춰 넘어온 경우에만 들린 위치부터 잇는다.
           const startOffset = fallbackOffset ?? 0;
           mentChannelRef.current = "element";
-          const result = await new Promise<"ok" | "blocked" | "failed">(
-            (resolve) => {
+          const result = await new Promise<
+            "ok" | "blocked" | "failed" | "interrupted"
+          >((resolve) => {
             let done = false;
             let started = false;
             let progressTimer = 0;
-            const finish = (v: "ok" | "blocked" | "failed") => {
+            let waitTimer = 0;
+            const finish = (
+              v: "ok" | "blocked" | "failed" | "interrupted",
+            ) => {
               if (done) return;
               done = true;
               // 새 멘트/종료에 밀려난 세대면 실패로 돌리지 않는다.
               // 실패로 돌리면 옛 speak 재시도가 새 멘트를 끊고
               // 이전 멘트를 다시 만든다.
-              if (stale()) v = "ok";
+              if (stale()) v = "interrupted";
               if (progressTimer) window.clearInterval(progressTimer);
+              if (waitTimer) window.clearTimeout(waitTimer);
               mentResolveRef.current = null;
               mentPendingBeginRef.current = null;
               resolve(v);
@@ -2152,28 +2200,74 @@ export function App() {
             // 멘트 음원이 남아 있으면 src 교체 직후 readyState·
             // duration이 옛 값을 가리켜, play()가 이전 멘트를
             // 처음부터 0.1초 틀고 새 음원으로 끊기는 일이 생긴다.
+            const previousSrc = audio.currentSrc;
             audio.pause();
             audio.removeAttribute("src");
             audio.load();
             audio.src = url;
-            let resolvedUrl = url;
+            // currentSrc 문자열을 정확히 비교하면 안 된다. 요소는
+            // document.baseURI 기준으로 src를 풀고, 게이트웨이·
+            // 인앱 WebView에서는 location.href 기준 주소와 달라질
+            // 수 있어, 새 음원이 다 실렸는데도 교체가 안 된 것으로
+            // 보고 재시도 끝에 멘트를 건너뛰었다. 비우고 다시 실은
+            // 뒤 도착한 loadedmetadata/canplay 이벤트 자체가 새
+            // 음원의 증거이고, 주소 비교는 경로가 같은지 보는
+            // 보조 수단으로만 쓴다.
+            let resolvedPath = "";
             try {
-              resolvedUrl = new URL(url, window.location.href).href;
+              resolvedPath = decodeURIComponent(
+                new URL(url, document.baseURI).pathname,
+              );
             } catch {
-              /* 그대로 비교한다 */
+              /* 경로 비교 없이 로딩 이벤트로 판단한다 */
             }
+            const sameResource = () => {
+              if (!audio.currentSrc || audio.currentSrc.startsWith("data:")) {
+                return false;
+              }
+              if (audio.currentSrc === previousSrc && previousSrc) {
+                // 같은 주소를 다시 트는 경우(같은 멘트 다시 듣기)는
+                // 비우고 다시 실었으므로 새 재생이 맞다. 단 로딩
+                // 이벤트 전에는 옛 readyState일 수 있어 아래에서
+                // 이벤트를 기다린다.
+                return false;
+              }
+              if (!resolvedPath) return audio.readyState >= 1;
+              try {
+                const currentPath = decodeURIComponent(
+                  new URL(audio.currentSrc).pathname,
+                );
+                return (
+                  currentPath === resolvedPath ||
+                  currentPath.endsWith(resolvedPath) ||
+                  resolvedPath.endsWith(currentPath)
+                );
+              } catch {
+                return audio.readyState >= 1;
+              }
+            };
             let reloadTried = false;
             const armWait = () => {
-              audio.onloadedmetadata = () => startFallback(false);
-              window.setTimeout(() => startFallback(true), 3000);
+              audio.onloadedmetadata = () => startFallback(false, true);
+              audio.oncanplay = () => startFallback(false, true);
+              if (waitTimer) window.clearTimeout(waitTimer);
+              waitTimer = window.setTimeout(
+                () => startFallback(true, false),
+                3000,
+              );
             };
-            const startFallback = (fromTimeout = false) => {
+            const startFallback = (
+              fromTimeout = false,
+              fromLoadEvent = false,
+            ) => {
               if (started || done || stale()) return;
-              if (audio.currentSrc !== resolvedUrl) {
-                // 아직 새 음원으로 교체되지 않았다. 지금 틀면
-                // 이전 멘트가 새어 나오므로 메타데이터를 기다리고,
-                // 타임아웃이면 한 번만 다시 실어 본다. 그래도
-                // 교체가 안 되면 옛 음원을 트는 대신 실패로 돌린다.
+              const resourceReady =
+                fromLoadEvent ||
+                (audio.readyState >= 1 && sameResource());
+              if (!resourceReady) {
+                // 아직 새 음원이 실리지 않았다. 지금 틀면 이전
+                // 멘트가 새어 나올 수 있으므로 메타데이터를
+                // 기다리고, 타임아웃이면 한 번만 다시 실어 본다.
                 if (!fromTimeout) {
                   armWait();
                   return;
@@ -2185,10 +2279,35 @@ export function App() {
                   armWait();
                   return;
                 }
-                finish("failed");
-                return;
+                // 다시 실은 뒤에도 주소 표기만 어긋나고 실제로는
+                // 메타데이터까지 도착한 경우까지 실패로 돌리면
+                // 멘트만 건너뛴다. 요소를 비우고 다시 실은 뒤의
+                // readyState는 새 음원의 것이다.
+                if (
+                  !(
+                    audio.readyState >= 1 &&
+                    audio.currentSrc &&
+                    !audio.currentSrc.startsWith("data:")
+                  )
+                ) {
+                  finish("failed");
+                  return;
+                }
               }
               started = true;
+              if (waitTimer) window.clearTimeout(waitTimer);
+              audio.onloadedmetadata = null;
+              audio.oncanplay = null;
+              if (
+                phaseRef.current === "ment" &&
+                Number.isFinite(audio.duration) &&
+                audio.duration > 0
+              ) {
+                setProgress({
+                  cur: Math.min(startOffset, audio.duration),
+                  dur: audio.duration,
+                });
+              }
               // 글자 수에 비해 터무니없이 짧은 파일은 잘린
               // 음성이다. 틀어 봐야 멘트가 스킵되므로 실패로
               // 돌려 다시 만들게 한다. 단, WebAudio에서 들린
@@ -2334,9 +2453,10 @@ export function App() {
               }
             };
             // readyState만 믿지 않는다. src 교체 직후에는 이전
-            // 음원의 readyState가 남아 있을 수 있어, currentSrc가
-            // 새 멘트로 바뀐 경우에만 즉시 시작한다.
-            if (audio.readyState >= 1 && audio.currentSrc === resolvedUrl) {
+            // 음원의 readyState가 남아 있을 수 있어, 새 음원
+            // 로딩 이벤트가 오거나 주소 경로가 새 멘트와 맞을
+            // 때만 시작한다(startFallback 안 검사).
+            if (audio.readyState >= 1 && sameResource()) {
               startFallback();
             } else {
               armWait();
@@ -2346,13 +2466,13 @@ export function App() {
             setSpeaking(false);
             mentChannelRef.current = null;
           }
-          return result;
+          return settle(result);
         } catch {
           if (!stale()) {
             setSpeaking(false);
             mentChannelRef.current = null;
           }
-          return stale() ? "ok" : "failed";
+          return stale() ? "interrupted" : settle("failed");
         }
       }
     },
@@ -2368,9 +2488,9 @@ export function App() {
         cacheKey?: string | null;
         respectPause?: boolean;
       },
-    ) => {
+    ): Promise<"ok" | "blocked" | "failed" | "interrupted"> => {
       const choice = liveRef.current.voiceChoice;
-      if (choice === "off") return;
+      if (choice === "off") return "ok";
       // 막힘 안내는 자동재생 정책에 실제로 막혔을 때만 띄운다.
       // 방송 시작 터치로 잠금을 풀어 둔 뒤의 로딩 실패는 터치
       // 안내가 아니라 음성을 다시 만들어 재생하는 쪽이 맞다.
@@ -2389,7 +2509,7 @@ export function App() {
       // 다시 만들고 채널을 바꿔 가며 몇 번 더 시도한 뒤에야
       // 곡으로 넘어간다. 구간 음성이 비어 있는 경우도 같은
       // 재시도 흐름을 탄다(기계소리로 대신 읽지 않는다).
-      const expectedMinSec = Math.max(2, text.length / 14);
+      const expectedMinSec = expectedMentMinSec(text);
       let url = audioUrl;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (!url) {
@@ -2420,11 +2540,17 @@ export function App() {
         if (result === "ok") {
           setNeedSoundTap(false);
           setNotice("");
-          return;
+          return "ok";
+        }
+        if (result === "interrupted") {
+          // 다른 멘트·종료·다음곡이 끼어든 것이다. 옛 재시도가
+          // 새 멘트를 끊지 않게 그대로 물러나고, 방송 구간 쪽이
+          // 자기 멘트를 다시 틀지 판단한다.
+          return "interrupted";
         }
         if (result === "blocked") {
           await handleBlocked();
-          return;
+          return "blocked";
         }
         // 실패한 파일은 버리고 다음 시도에서 새로 만든다.
         url = null;
@@ -2436,6 +2562,7 @@ export function App() {
         `${voiceLabel(choice)} 음성을 재생하지 못했어요. 곡으로 넘어가요.`,
       );
       await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      return "failed";
     },
     [playMentAudio, setNeedSoundTap],
   );
@@ -3268,50 +3395,89 @@ export function App() {
         cur: 0,
         dur: Math.min(75, Math.max(4, segment.ment.length / 6 + 1.5)),
       });
-      if (liveRef.current.voiceChoice === "off" && !opts?.forceMent) {
-        await new Promise((resolve) => window.setTimeout(resolve, 500));
-      } else if (opts?.forceMent && segment.audioUrl) {
-        const expectedMinSec = Math.max(2, segment.ment.length / 14);
-        let result = await playMentAudio(segment.audioUrl, {
-          cacheKey: segment.audioBlobKey,
-          respectPause: true,
-          expectedMinSec,
-        });
-        if (result === "failed") {
-          // 채널을 바꿔 한 번 더 틀고, 그래도 안 되면 음성을
-          // 다시 만들어 재생한다. 바로 곡으로 넘어가면 누른
-          // 멘트가 스킵된 것처럼 들린다.
-          result = await playMentAudio(segment.audioUrl, {
+      const playSegmentMent = async (): Promise<
+        "ok" | "blocked" | "failed" | "interrupted"
+      > => {
+        if (liveRef.current.voiceChoice === "off" && !opts?.forceMent) {
+          await new Promise((resolve) => window.setTimeout(resolve, 500));
+          return "ok";
+        }
+        if (opts?.forceMent && segment.audioUrl) {
+          const expectedMinSec = expectedMentMinSec(segment.ment);
+          let result = await playMentAudio(segment.audioUrl, {
             cacheKey: segment.audioBlobKey,
             respectPause: true,
             expectedMinSec,
-            forceElement: true,
           });
+          if (result === "failed") {
+            // 채널을 바꿔 한 번 더 틀고, 그래도 안 되면 음성을
+            // 다시 만들어 재생한다. 바로 곡으로 넘어가면 누른
+            // 멘트가 스킵된 것처럼 들린다.
+            result = await playMentAudio(segment.audioUrl, {
+              cacheKey: segment.audioBlobKey,
+              respectPause: true,
+              expectedMinSec,
+              forceElement: true,
+            });
+          }
+          if (result === "failed" && liveRef.current.voiceChoice !== "off") {
+            return speak(segment.ment, null, segment.voiceError, {
+              respectPause: true,
+            });
+          }
+          if (result === "blocked") {
+            setNeedSoundTap(true);
+            setNotice("멘트 음성 재생이 막혔어요. 화면을 한 번 눌러주세요.");
+            // 바로 곡으로 넘어가지 않고 멘트 길이만큼 기다린다.
+            // 그 사이 화면을 누르면 멘트 처음부터 다시 나온다.
+            const waitSec = Math.min(
+              35,
+              Math.max(2, segment.ment.length / 7),
+            );
+            await new Promise((resolve) =>
+              window.setTimeout(resolve, waitSec * 1000),
+            );
+            return "blocked";
+          }
+          if (result === "failed") {
+            setNotice("멘트 음성을 재생하지 못했어요. 곡으로 넘어가요.");
+          }
+          return result;
         }
-        if (result === "failed" && liveRef.current.voiceChoice !== "off") {
-          await speak(segment.ment, null, segment.voiceError, {
-            respectPause: true,
-          });
-        } else if (result === "blocked") {
-          setNeedSoundTap(true);
-          setNotice("멘트 음성 재생이 막혔어요. 화면을 한 번 눌러주세요.");
-          // 바로 곡으로 넘어가지 않고 멘트 길이만큼 기다린다.
-          // 그 사이 화면을 누르면 멘트 처음부터 다시 나온다.
-          const waitSec = Math.min(
-            35,
-            Math.max(2, segment.ment.length / 7),
-          );
-          await new Promise((resolve) =>
-            window.setTimeout(resolve, waitSec * 1000),
-          );
-        } else if (result !== "ok") {
-          setNotice("멘트 음성을 재생하지 못했어요. 곡으로 넘어가요.");
-        }
-      } else {
-        await speak(segment.ment, segment.audioUrl, segment.voiceError, {
+        return speak(segment.ment, segment.audioUrl, segment.voiceError, {
           cacheKey: segment.audioBlobKey,
           respectPause: true,
         });
+      };
+      let mentResult = await playSegmentMent();
+      // 기록 멘트 다시 듣기·목소리 미리듣기가 방송 멘트를 끊으면
+      // 예전에는 중단이 성공으로 처리돼 바로 곡으로 넘어갔다.
+      // 끼어든 멘트가 끝날 때까지 기다렸다가 방송 멘트를 처음부터
+      // 다시 틀고, 그 뒤에야 곡으로 간다. 종료·다음곡·직접 재생은
+      // run이 바뀌어 여기서 되살아나지 않는다.
+      for (
+        let replay = 0;
+        mentResult === "interrupted" &&
+        replay < 3 &&
+        run === mentRunRef.current &&
+        broadcastingRef.current &&
+        liveRef.current.voiceChoice !== "off";
+        replay++
+      ) {
+        while (
+          mentActiveRef.current &&
+          run === mentRunRef.current &&
+          broadcastingRef.current
+        ) {
+          await new Promise((resolve) => window.setTimeout(resolve, 200));
+        }
+        if (run !== mentRunRef.current || !broadcastingRef.current) break;
+        mentPhaseStartRef.current = Date.now();
+        setProgress({
+          cur: 0,
+          dur: Math.min(75, Math.max(4, segment.ment.length / 6 + 1.5)),
+        });
+        mentResult = await playSegmentMent();
       }
       // 멘트 일시정지 중에는 곡으로 넘어가지 않는다. 재개 후
       // 멘트가 끝나면 평소대로 곡이 이어진다.
@@ -4930,7 +5096,7 @@ export function App() {
       }
       if (audioUrl) {
         const result = await playMentAudio(audioUrl);
-        if (result !== "ok") setNotice("미리듣기 재생이 막혔어요. 다시 눌러보세요.");
+        if (result !== "ok" && result !== "interrupted") setNotice("미리듣기 재생이 막혔어요. 다시 눌러보세요.");
         else setNotice("");
       }
     } catch {
@@ -5050,9 +5216,38 @@ export function App() {
       if (wasPreview) songAudioRef.current?.pause();
       else sendCommand("pauseVideo");
     }
-    const result = await playMentAudio(audioUrl);
-    if (result !== "ok") setNotice("멘트 음성을 재생하지 못했어요.");
-    else setNotice("");
+    let result = await playMentAudio(audioUrl, {
+      expectedMinSec: expectedMentMinSec(m.text),
+    });
+    if (result === "failed") {
+      // 옛 음성 파일이 잘렸거나 길이가 어긋나면 새로 만들어
+      // 붙이고 다시 튼다. 기록 멘트도 방송 멘트와 같은 검사를
+      // 받아 중간에 끊긴 채 끝나지 않는다.
+      const voice = SERVER_VOICES.some((v) => v.id === m.voice)
+        ? (m.voice as ServerVoice)
+        : serverVoice();
+      if (voice) {
+        setNotice("멘트 음성을 다시 만드는 중…");
+        try {
+          const made = await api.synthesizeMentAudio({
+            text: m.text,
+            voice,
+            messageId: m.id > 0 ? m.id : undefined,
+          });
+          if (made.audioUrl) {
+            void invalidate();
+            result = await playMentAudio(made.audioUrl, {
+              expectedMinSec: expectedMentMinSec(m.text),
+              forceElement: true,
+            });
+          }
+        } catch {
+          /* 아래 안내로 이어진다 */
+        }
+      }
+    }
+    if (result !== "ok" && result !== "interrupted") setNotice("멘트 음성을 재생하지 못했어요.");
+    else if (result === "ok") setNotice("");
     localOverrideRef.current = false;
     if (wasPlaying) {
       if (wasPreview && songAudioRef.current) { songAudioRef.current.muted = false; songAudioRef.current.play().catch(() => undefined); }
@@ -6725,9 +6920,9 @@ export function App() {
           <div className="mt-6 rounded-3xl bg-[var(--accent-soft)] px-4 py-4">
             <p className="text-[13px] font-bold">💌 잘 쓰고 계신가요?</p>
             <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
-              제작자 초대코드를 등록해 주시면 제작에 큰 힘이 돼요. 가입 후
-              48시간 안에 Muse 설정에서 입력하면 우리 모두 Muse 토큰
-              10억 개를 받아요.
+              초대코드 등록하면 10억 토큰을 받을 수 있어요. 가입 후
+              48시간 안에 Muse 설정에서 입력해 주세요. 제작자에게도 큰
+              힘이 돼요.
             </p>
             <button
               type="button"

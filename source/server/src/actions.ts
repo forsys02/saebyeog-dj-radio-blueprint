@@ -1931,13 +1931,47 @@ function splitSpeechChunks(text: string): string[] {
   return chunks.filter(Boolean);
 }
 
-// 이어 붙일 때 중간 조각의 ID3 태그는 걷어낸다. 프레임만 남아야
-// 디코더가 끊기지 않고 한 파일로 읽는다.
-function stripMp3Tags(bytes: Uint8Array, isFirst: boolean, isLast: boolean): Uint8Array {
+// 이어 붙일 때 각 조각의 ID3 태그와 Xing/Info 헤더 프레임을
+// 걷어낸다. 첫 조각의 Xing 헤더에는 첫 조각만의 프레임 수·길이가
+// 적혀 있어, 그대로 두면 일부 디코더(특히 <audio> 요소 채널)가
+// 긴 멘트 전체가 아니라 첫 조각 길이에서 끝난 것으로 보고
+// 멘트를 중간에 끊는다. 중간 조각의 Xing 프레임도 같은 이유로
+// 남기지 않는다. 실제 오디오 프레임만 이어 붙인다.
+function mp3FrameLength(bytes: Uint8Array, offset: number): number {
+  if (offset + 4 > bytes.length) return 0;
+  const b1 = bytes[offset + 1] ?? 0;
+  const b2 = bytes[offset + 2] ?? 0;
+  if ((bytes[offset] ?? 0) !== 0xff || (b1 & 0xe0) !== 0xe0) return 0;
+  const version = (b1 >> 3) & 0x03; // 3=MPEG1, 2=MPEG2, 0=MPEG2.5
+  const layer = (b1 >> 1) & 0x03; // 1=Layer III
+  if (version === 1 || layer !== 1) return 0;
+  const bitrateIndex = (b2 >> 4) & 0x0f;
+  const sampleIndex = (b2 >> 2) & 0x03;
+  const padding = (b2 >> 1) & 0x01;
+  if (bitrateIndex === 0 || bitrateIndex === 15 || sampleIndex === 3) {
+    return 0;
+  }
+  const bitrates =
+    version === 3
+      ? [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+      : [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  const sampleRates =
+    version === 3
+      ? [44100, 48000, 32000]
+      : version === 2
+        ? [22050, 24000, 16000]
+        : [11025, 12000, 8000];
+  const bitrate = (bitrates[bitrateIndex] ?? 0) * 1000;
+  const sampleRate = sampleRates[sampleIndex] ?? 0;
+  if (!bitrate || !sampleRate) return 0;
+  const coefficient = version === 3 ? 144 : 72;
+  return Math.floor((coefficient * bitrate) / sampleRate) + padding;
+}
+
+function stripMp3Tags(bytes: Uint8Array): Uint8Array {
   let start = 0;
   let end = bytes.length;
   if (
-    !isFirst &&
     bytes.length > 10 &&
     bytes[0] === 0x49 && // I
     bytes[1] === 0x44 && // D
@@ -1948,10 +1982,10 @@ function stripMp3Tags(bytes: Uint8Array, isFirst: boolean, isLast: boolean): Uin
       ((bytes[7] ?? 0) & 0x7f) * 0x4000 +
       ((bytes[8] ?? 0) & 0x7f) * 0x80 +
       ((bytes[9] ?? 0) & 0x7f);
-    start = Math.min(bytes.length, 10 + size);
+    const footer = (bytes[5] ?? 0) & 0x10 ? 10 : 0;
+    start = Math.min(bytes.length, 10 + size + footer);
   }
   if (
-    !isLast &&
     bytes.length > 128 &&
     bytes[bytes.length - 128] === 0x54 && // T
     bytes[bytes.length - 127] === 0x41 && // A
@@ -1959,7 +1993,48 @@ function stripMp3Tags(bytes: Uint8Array, isFirst: boolean, isLast: boolean): Uin
   ) {
     end = bytes.length - 128;
   }
+  // 첫 프레임이 Xing/Info 헤더 프레임이면 그 프레임만 버린다.
+  // 헤더 위치는 MPEG 버전·채널 모드에 따라 정해져 있어, 오디오
+  // 데이터 속 우연한 문자열과 구분된다.
+  let frameOffset = start;
+  while (
+    frameOffset + 4 <= end &&
+    mp3FrameLength(bytes, frameOffset) === 0 &&
+    frameOffset - start < 1024
+  ) {
+    frameOffset += 1;
+  }
+  const frameLength = mp3FrameLength(bytes, frameOffset);
+  if (frameLength > 0 && frameOffset + frameLength <= end) {
+    const version = ((bytes[frameOffset + 1] ?? 0) >> 3) & 0x03;
+    const mono = ((bytes[frameOffset + 3] ?? 0) >> 6) === 3;
+    const headerOffset =
+      frameOffset + 4 + (version === 3 ? (mono ? 17 : 32) : mono ? 9 : 17);
+    const tag = String.fromCharCode(
+      bytes[headerOffset] ?? 0,
+      bytes[headerOffset + 1] ?? 0,
+      bytes[headerOffset + 2] ?? 0,
+      bytes[headerOffset + 3] ?? 0,
+    );
+    if (tag === "Xing" || tag === "Info") {
+      start = frameOffset + frameLength;
+    } else {
+      start = frameOffset;
+    }
+  }
   return bytes.subarray(start, end);
+}
+
+function joinMp3Parts(parts: Uint8Array[]): Uint8Array {
+  const trimmed = parts.map((part) => stripMp3Tags(part));
+  const total = trimmed.reduce((sum, part) => sum + part.length, 0);
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const part of trimmed) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
 }
 
 async function synthesizeChunk(
@@ -1989,10 +2064,7 @@ async function synthesizeChunk(
       synthesizeChunk(ctx, text.slice(0, cut).trim(), voice, depth + 1),
       synthesizeChunk(ctx, text.slice(cut).trim(), voice, depth + 1),
     ]);
-    const joined = new Uint8Array(a.length + b.length);
-    joined.set(a, 0);
-    joined.set(b, a.length);
-    return joined;
+    return joinMp3Parts([a, b]);
   }
 }
 
@@ -2024,17 +2096,8 @@ async function synthesizeMent(
       },
     );
     await Promise.all(workers);
-    const trimmed = parts.map((p, i) =>
-      stripMp3Tags(p, i === 0, i === parts.length - 1),
-    );
-    const total = trimmed.reduce((sum, p) => sum + p.length, 0);
-    if (total < 2048) throw new Error("음성 파일이 너무 작아요");
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const part of trimmed) {
-      bytes.set(part, offset);
-      offset += part.length;
-    }
+    const bytes = joinMp3Parts(parts);
+    if (bytes.length < 2048) throw new Error("음성 파일이 너무 작아요");
     const key = `ment/${voice}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.mp3`;
     await ctx.blobs.put(key, bytes, { contentType: "audio/mpeg" });
     return { audioBlobKey: key, audioUrl: await ctx.blobs.getUrl(key), error: null };

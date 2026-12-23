@@ -276,37 +276,93 @@ const EMBED_ORIGIN =
     ? window.location.origin
     : "";
 
-// 라디오 버전. 설정 팝업 제목 「방송 설정」 옆에 간략히 표시한다.
-// 기능을 고칠 때마다 이 숫자와 설계도·복제 패키지 버전을 함께 올린다.
-const APP_VERSION = "v71";
+// 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
+// 설계도 버전과 함께 하나씩 올린다.
+const APP_VERSION = "v72";
 
 // 설정의 「라디오 브라우저로 열기 (블투제어)」 링크. 휴대폰 브라우저에서
 // 열면 블루투스 다음곡 키(nexttrack 핸들러)가 동작해서 붙인 버튼이다.
-// 그런데 뮤즈 앱 안 WebView에서는 muse.ai 주소가 앱 내부 이동으로
-// 가로채져 target=_blank를 눌러도 아무 일도 일어나지 않는다(2026-12-23
-// 실기기 신고). 안드로이드 앱 WebView(UA에 "; wv)")에서만 크롬을
-// 지정한 intent 주소로 바꿔 브라우저로 빠져나가고, 크롬이 없으면
-// 원래 주소로 폴백한다. PC·이미 브라우저인 경우는 평소 링크 그대로다.
+// 뮤즈 앱 안에서는 muse.ai 주소가 앱 내부 이동으로 가로채져
+// target=_blank를 눌러도 아무 일도 일어나지 않는다(2026-12-23 신고).
+// v70은 UA에 "; wv)"가 있을 때만 JS로 intent 주소를 location에
+// 넣었는데 여전히 안 열렸다(같은 날 재신고). 원인은 두 가지로 본다:
+// ① 뮤즈 앱 WebView UA에 wv 표식이 없어 조건에서 걸러졌을 가능성,
+// ② 라디오는 앱 안 iframe이라 하위 프레임의 intent 이동은
+// WebView가 가로채지 않고 조용히 막힌다(shouldOverrideUrlLoading은
+// 최상위 프레임 이동에만 온다).
+// 그래서 v72는 안드로이드 앱 WebView로 보이는 경우 링크 자체를
+// 크롬 지정 intent 주소로 만들고 target=_top으로 최상위 이동시켜
+// 앱이 intent를 받아 크롬을 열게 한다. 이미 실제 브라우저(크롬·
+// 삼성·웨일 등)면 평소 target=_blank 링크 그대로라 듣던 방송이
+// 끊기지 않는다. 그래도 안 열리면(눌렀는데 화면이 그대로면)
+// 주소 복사·기본 브라우저 열기 버튼 쌍이 아래에 나타난다.
 const RADIO_BROWSER_URL =
   "https://muse.ai/library/artifacts/saebyeog-dj-radio";
-function openRadioInBrowser(event: ReactMouseEvent<HTMLAnchorElement>) {
-  if (
-    event.defaultPrevented ||
-    event.button !== 0 ||
-    event.metaKey ||
-    event.ctrlKey ||
-    event.shiftKey ||
-    event.altKey
-  ) {
-    return;
-  }
+const RADIO_BROWSER_FALLBACK = encodeURIComponent(RADIO_BROWSER_URL);
+const RADIO_CHROME_INTENT_URL =
+  "intent://muse.ai/library/artifacts/saebyeog-dj-radio" +
+  "#Intent;scheme=https;action=android.intent.action.VIEW;" +
+  "category=android.intent.category.BROWSABLE;" +
+  `package=com.android.chrome;S.browser_fallback_url=${RADIO_BROWSER_FALLBACK};end`;
+const RADIO_GENERIC_INTENT_URL =
+  "intent://muse.ai/library/artifacts/saebyeog-dj-radio" +
+  "#Intent;scheme=https;action=android.intent.action.VIEW;" +
+  "category=android.intent.category.BROWSABLE;" +
+  `S.browser_fallback_url=${RADIO_BROWSER_FALLBACK};end`;
+
+// 안드로이드인데 실제 브라우저가 아닌 경우 = 앱 안 WebView로 본다.
+// 실제 크롬은 UA에 Version/4.0·wv 표식이 없고, 삼성·웨일·엣지·
+// 파이어폭스는 자기 이름을 밝힌다. 그 외 안드로이드(뮤즈 앱 포함)는
+// intent로 빠져나간다.
+function isAndroidAppWebView(): boolean {
   const ua = navigator.userAgent;
-  if (!/Android/i.test(ua) || !/;\s*wv\)/i.test(ua)) return;
-  event.preventDefault();
-  const fallback = encodeURIComponent(RADIO_BROWSER_URL);
-  window.location.href =
-    "intent://muse.ai/library/artifacts/saebyeog-dj-radio" +
-    `#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${fallback};end`;
+  if (!/Android/i.test(ua)) return false;
+  if (/SamsungBrowser|Whale|EdgA|OPR\/|Firefox/i.test(ua)) return false;
+  if (
+    /Chrome\/\d+/i.test(ua) &&
+    !/Version\/4\.0/i.test(ua) &&
+    !/;\s*wv\)/i.test(ua)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// 오디오 포커스 획득(v72). 방송 시작·재생 재개 탭(사용자 제스처)
+// 안에서 동기적으로 불러, 첫 멘트 생성을 기다리는 동안에도 다른
+// 플레이어/카플레이가 멈추고 이 라디오가 지금 재생 중으로 잡히게
+// 한다. 웹에서 가능한 범위는 여기까지다:
+// - navigator.audioSession.type="playback" (iOS 사파리·카플레이:
+//   독점 재생 카테고리라 다른 앱 소리를 멈춘다)
+// - MediaSession 메타데이터 + playbackState="playing"을 제스처
+//   안에서 먼저 세운다(안드로이드 크롬·블루투스·차량 화면이
+//   이 세션을 지금 재생으로 본다). 곡 제목은 아래 메타데이터
+//   이펙트가 곧바로 실제 곡으로 갈아 끼운다.
+// 핸들러는 nexttrack 하나만 유지한다. play/pause 핸들러를
+// 재도입하면 브라우저 기본 재생/일시정지를 가로채 배경재생이
+// 깨졌던 이력(2026-12-18 롤백)이 있어 넣지 않는다. 무음 루프도
+// 만들지 않는다. 실제 소리는 시작 제스처 안의 오프닝 배경음과
+// unlockAudio의 요소 재생이 이어받는다.
+function claimAudioFocus() {
+  try {
+    const audioSession = (
+      navigator as Navigator & { audioSession?: { type: string } }
+    ).audioSession;
+    if (audioSession) audioSession.type = "playback";
+  } catch {
+    // 미지원 브라우저에서는 조용히 무시한다.
+  }
+  try {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: "새벽 DJ 라디오",
+      artist: "새벽 DJ",
+      album: "새벽 DJ 라디오",
+    });
+    navigator.mediaSession.playbackState = "playing";
+  } catch {
+    // 메타데이터 실패가 재생을 막으면 안 된다.
+  }
 }
 
 // 저장 판정용 곡 표기 정규화(서버 normalizeSongPart와 같은 규칙).
@@ -403,6 +459,14 @@ export function App() {
     "idle" | "copied" | "failed"
   >("idle");
   const inviteCopyTimerRef = useRef<number | null>(null);
+  // 브라우저 열기를 눌렀는데 화면이 그대로면(앱이 intent까지
+  // 막은 경우) 주소 복사·기본 브라우저 버튼 쌍을 보여준다.
+  // 평소에는 공간을 차지하지 않는다.
+  const [browserFallbackVisible, setBrowserFallbackVisible] = useState(false);
+  const [browserCopyState, setBrowserCopyState] = useState<
+    "idle" | "copied" | "failed"
+  >("idle");
+  const browserOpenTimerRef = useRef<number | null>(null);
   // 가사: 평소에는 보이지 않고, 곡 행 저장 버튼 왼쪽 가사 버튼을
   // 눌렀을 때만 멘트 피드 자리에 눈으로만 표시한다. DJ 멘트 음성으로
   // 읽지 않으며, 재생 동작은 건드리지 않는다. 새로고침하면
@@ -481,28 +545,32 @@ export function App() {
   };
   const openSettings = () => openOverlay("settings");
   const closeSettings = () => closeOverlay("settings");
-  // 제작자 초대코드 복사. 인앱 WebView에서 Clipboard API가 막힐 수
-  // 있어 임시 textarea + execCommand 폴백까지 둔다.
-  const copyInviteCode = async () => {
-    const code = "TGT4YH";
-    let copied = false;
+  // 인앱 WebView에서 Clipboard API가 막힐 수 있어 임시
+  // textarea + execCommand 폴백까지 둔다.
+  const copyText = async (text: string): Promise<boolean> => {
     try {
-      await navigator.clipboard.writeText(code);
-      copied = true;
+      await navigator.clipboard.writeText(text);
+      return true;
     } catch {
       const ta = document.createElement("textarea");
-      ta.value = code;
+      ta.value = text;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
+      let copied = false;
       try {
         copied = document.execCommand("copy");
       } catch {
         copied = false;
       }
       ta.remove();
+      return copied;
     }
+  };
+  // 제작자 초대코드 복사.
+  const copyInviteCode = async () => {
+    const copied = await copyText("TGT4YH");
     setInviteCopyState(copied ? "copied" : "failed");
     if (inviteCopyTimerRef.current !== null) {
       window.clearTimeout(inviteCopyTimerRef.current);
@@ -511,6 +579,50 @@ export function App() {
       setInviteCopyState("idle");
       inviteCopyTimerRef.current = null;
     }, 2500);
+  };
+  // 브라우저 열기 클릭 뒤 화면이 앱 밖으로 나갔는지 본다.
+  // 크롬이 열리면 이 화면은 숨겨지므로 폴백을 띄우지 않고,
+  // 1.6초 뒤에도 그대로 보이면 막힌 것으로 보고 주소 복사·
+  // 기본 브라우저 버튼 쌍을 보여준다. PC는 새 탭이 뒤에 열려도
+  // 화면이 그대로라 감지 대상에서 뺀다.
+  const watchBrowserOpen = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    if (!/Android|iPhone|iPad/i.test(navigator.userAgent)) return;
+    if (browserOpenTimerRef.current !== null) {
+      window.clearTimeout(browserOpenTimerRef.current);
+    }
+    browserOpenTimerRef.current = window.setTimeout(() => {
+      browserOpenTimerRef.current = null;
+      if (document.visibilityState === "visible") {
+        setBrowserFallbackVisible(true);
+      }
+    }, 1600);
+  };
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") return;
+      if (browserOpenTimerRef.current !== null) {
+        window.clearTimeout(browserOpenTimerRef.current);
+        browserOpenTimerRef.current = null;
+      }
+      setBrowserFallbackVisible(false);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+  const copyRadioBrowserUrl = async () => {
+    const copied = await copyText(RADIO_BROWSER_URL);
+    setBrowserCopyState(copied ? "copied" : "failed");
+    window.setTimeout(() => setBrowserCopyState("idle"), 2500);
   };
   const openLyrics = () => openOverlay("lyrics");
   const closeLyrics = () => closeOverlay("lyrics");
@@ -4268,6 +4380,9 @@ export function App() {
     // 연속 클릭 방지: 기준 복원을 기다리기 전에 방송 중으로 잡아
     // 버튼을 종료로 바꾸고, 두 번째 시작은 무시한다.
     if (broadcastingRef.current) return;
+    // 제스처 안에서 먼저 포커스를 잡아야 첫 멘트 생성 중에도
+    // 다른 플레이어/카플레이가 멈춘다.
+    claimAudioFocus();
     unlockAudio();
     // 첫 멘트 음성이 나오기 전 공백을 빈소리로 두지 않는다.
     // 클릭 제스처 안에서 부드러운 배경음을 먼저 깔고, 멘트
@@ -4397,6 +4512,7 @@ export function App() {
   // 멘트로 이어진다. 방송이 멈춰 있던 상태면 이 곡으로 방송이
   // 시작되는 셈이라, 기기가 바뀌어도 누른 곡부터 나와야 한다.
   const playDirectSong = async (song: Song, withVideo = false) => {
+    claimAudioFocus();
     unlockAudio();
     // 누른 순간이 최신 조작이다. 연달아 다른 곡 버튼을 누르면
     // 마지막에 누른 곡만 남고, 먼저 누른 곡의 늦은 처리가
@@ -4482,9 +4598,12 @@ export function App() {
   // 곡 오디오 요소가 만드는 미디어 세션에 nexttrack 핸들러만
   // 얹는다. 재생/일시정지는 지금도 잘 되므로 play/pause 핸들러를
   // 등록해 브라우저 기본 동작을 가로채지 않고, previoustrack·
-  // stop·playbackState·position state도 건드리지 않는다. 무음
+  // stop·position state도 건드리지 않는다. 무음
   // 루프 같은 별도 재생 요소도 만들지 않는다(2026-12-18 알림바
   // 롤백 교훈: 배경재생을 깨뜨린 건 무음 루프와 세션 가로채기였다).
+  // v72에서 playbackState만 실제 상태와 맞추기 시작했다. 상태를
+  // 알리는 것뿐이라 기본 동작을 가로채지 않고, 다른 플레이어/
+  // 카플레이가 이 세션을 지금 재생으로 보고 멈추는 데 필요하다.
   // 다음곡 키는 화면의 「다음곡 추천」 버튼과 완전히 같은 경로다.
   // 멘트 중 눌러도 멘트+곡을 건너뛰어 다음 멘트로 넘어가고,
   // 멘트 생성 중(busy)에는 버튼이 비활성인 것과 같이 받지 않는다.
@@ -4511,10 +4630,13 @@ export function App() {
     };
   }, []);
 
-  // 차량·이어폰 화면에 지금 곡 제목/가수가 뜨도록 메타데이터만
-  // 맞춘다. 방송 중일 때만 쓰고, 방송을 끄면 걷어낸다. 재생
-  // 상태(playbackState)는 실제 요소 재생을 브라우저가 그대로
-  // 반영하게 두어 재생/일시정지 동작에 끼어들지 않는다.
+  // 차량·이어폰 화면에 지금 곡 제목/가수가 뜨도록 메타데이터를
+  // 맞추고, playbackState도 실제 상태와 맞춘다(v72 오디오
+  // 포커스). 방송 중일 때만 쓰고, 방송을 끄면 걷어낸다.
+  // 멘트 생성 중(busy)에도 오프닝 배경음이 나가고 방송이 이어지는
+  // 중이라 playing으로 둔다. 사용자가 멈춘 상태(멘트 일시정지·
+  // 곡 일시정지)만 paused다. play/pause 핸들러는 여전히 없어
+  // 브라우저 기본 재생/일시정지 동작에 끼어들지 않는다.
   const mediaMetadataSetRef = useRef(false);
   const mediaTitle = displaySong?.title ?? "";
   const mediaArtist = displaySong?.artist ?? "";
@@ -4525,6 +4647,7 @@ export function App() {
       if (!broadcasting) {
         if (mediaMetadataSetRef.current) {
           navigator.mediaSession.metadata = null;
+          navigator.mediaSession.playbackState = "none";
           mediaMetadataSetRef.current = false;
         }
         return;
@@ -4539,11 +4662,22 @@ export function App() {
         album: "새벽 DJ 라디오",
         artwork: mediaArtwork ? [{ src: mediaArtwork }] : [],
       });
+      navigator.mediaSession.playbackState =
+        playing || busy || (speaking && !mentPaused) ? "playing" : "paused";
       mediaMetadataSetRef.current = true;
     } catch {
       // 메타데이터 실패가 재생을 막으면 안 된다.
     }
-  }, [broadcasting, speaking, mediaTitle, mediaArtist, mediaArtwork]);
+  }, [
+    broadcasting,
+    speaking,
+    playing,
+    mentPaused,
+    busy,
+    mediaTitle,
+    mediaArtist,
+    mediaArtwork,
+  ]);
 
   // 가사 버튼을 켠 동안에만 지금 곡 가사를 가져온다. 곡이 바뀌면
   // 새 곡 가사로 따라가고, 끄면 가져오지도 보여주지도 않는다.
@@ -5003,6 +5137,11 @@ export function App() {
   };
 
   const togglePlayPause = async () => {
+    // 일시정지하는 탭이 아니라 재생을 (다시) 시작하는 탭에서만
+    // 제스처 안에서 포커스를 잡는다.
+    if (!liveRef.current.playing && !(speaking && !mentPaused)) {
+      claimAudioFocus();
+    }
     unlockAudio();
     // 방송을 여는 중(첫 멘트 생성)이나 곡 종료 뒤 다음 멘트를
     // 만드는 중에 재생/커버를 누르면, 마지막 곡 직접 재생으로
@@ -6517,15 +6656,47 @@ export function App() {
               </button>
             </div>
             <a
-              href={RADIO_BROWSER_URL}
-              target="_blank"
+              href={
+                isAndroidAppWebView()
+                  ? RADIO_CHROME_INTENT_URL
+                  : RADIO_BROWSER_URL
+              }
+              target={isAndroidAppWebView() ? "_top" : "_blank"}
               rel="noopener noreferrer"
               aria-label="라디오 브라우저로 열기 (블투제어)"
-              onClick={openRadioInBrowser}
+              onClick={watchBrowserOpen}
               className="btn-depth mt-3 flex w-full items-center justify-center rounded-full bg-[var(--accent)] px-3 py-2.5 text-[13px] font-bold text-[var(--on-accent)]"
             >
               🌐 라디오 브라우저로 열기 (블투제어)
             </a>
+            {browserFallbackVisible && (
+              <div className="mt-2 flex gap-1.5">
+                <button
+                  type="button"
+                  aria-label="라디오 주소 복사"
+                  onClick={() => void copyRadioBrowserUrl()}
+                  className="flex-1 rounded-full bg-[var(--surface-alt)] px-3 py-2 text-[13px] font-bold"
+                >
+                  {browserCopyState === "copied"
+                    ? "✓ 주소 복사됨"
+                    : browserCopyState === "failed"
+                      ? "복사 막힘"
+                      : "📋 주소 복사"}
+                </button>
+                {/Android/i.test(navigator.userAgent) && (
+                  <a
+                    href={RADIO_GENERIC_INTENT_URL}
+                    target="_top"
+                    rel="noopener noreferrer"
+                    aria-label="기본 브라우저로 열기"
+                    onClick={watchBrowserOpen}
+                    className="btn-depth flex flex-1 items-center justify-center rounded-full bg-[var(--surface-alt)] px-3 py-2 text-[13px] font-bold"
+                  >
+                    🌐 기본 브라우저로 열기
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
           <p className="mt-4 text-[13px] font-bold">🎙️ DJ 목소리</p>

@@ -276,6 +276,10 @@ const EMBED_ORIGIN =
     ? window.location.origin
     : "";
 
+// 라디오 버전. 설정 팝업 제목 「방송 설정」 옆에 간략히 표시한다.
+// 기능을 고칠 때마다 이 숫자와 설계도·복제 패키지 버전을 함께 올린다.
+const APP_VERSION = "v71";
+
 // 설정의 「라디오 브라우저로 열기 (블투제어)」 링크. 휴대폰 브라우저에서
 // 열면 블루투스 다음곡 키(nexttrack 핸들러)가 동작해서 붙인 버튼이다.
 // 그런데 뮤즈 앱 안 WebView에서는 muse.ai 주소가 앱 내부 이동으로
@@ -6497,7 +6501,12 @@ export function App() {
               나머지는 패널 안에서만 스크롤한다. */}
           <div className="sticky top-0 z-10 -mx-5 bg-[var(--surface)] px-5 pt-4 pb-3">
             <div className="flex items-center justify-between">
-              <p className="text-[15px] font-bold">방송 설정</p>
+              <p className="text-[15px] font-bold">
+                방송 설정{" "}
+                <span className="text-[11px] font-medium text-[var(--dim)]">
+                  {APP_VERSION}
+                </span>
+              </p>
               <button
                 type="button"
                 aria-label="설정 팝업 닫기"

@@ -7,6 +7,7 @@ import {
   type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
@@ -274,6 +275,35 @@ const EMBED_ORIGIN =
   typeof window !== "undefined" && window.location.origin.startsWith("http")
     ? window.location.origin
     : "";
+
+// 설정의 「라디오 브라우저로 열기 (블투제어)」 링크. 휴대폰 브라우저에서
+// 열면 블루투스 다음곡 키(nexttrack 핸들러)가 동작해서 붙인 버튼이다.
+// 그런데 뮤즈 앱 안 WebView에서는 muse.ai 주소가 앱 내부 이동으로
+// 가로채져 target=_blank를 눌러도 아무 일도 일어나지 않는다(2026-12-23
+// 실기기 신고). 안드로이드 앱 WebView(UA에 "; wv)")에서만 크롬을
+// 지정한 intent 주소로 바꿔 브라우저로 빠져나가고, 크롬이 없으면
+// 원래 주소로 폴백한다. PC·이미 브라우저인 경우는 평소 링크 그대로다.
+const RADIO_BROWSER_URL =
+  "https://muse.ai/library/artifacts/saebyeog-dj-radio";
+function openRadioInBrowser(event: ReactMouseEvent<HTMLAnchorElement>) {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  const ua = navigator.userAgent;
+  if (!/Android/i.test(ua) || !/;\s*wv\)/i.test(ua)) return;
+  event.preventDefault();
+  const fallback = encodeURIComponent(RADIO_BROWSER_URL);
+  window.location.href =
+    "intent://muse.ai/library/artifacts/saebyeog-dj-radio" +
+    `#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${fallback};end`;
+}
 
 // 저장 판정용 곡 표기 정규화(서버 normalizeSongPart와 같은 규칙).
 // 같은 곡이라도 공식 음원·MV·Topic 등 videoId가 달라질 수 있어,
@@ -6478,13 +6508,14 @@ export function App() {
               </button>
             </div>
             <a
-              href="https://muse.ai/library/artifacts/saebyeog-dj-radio"
+              href={RADIO_BROWSER_URL}
               target="_blank"
               rel="noopener noreferrer"
-              aria-label="라디오 브라우저로 열기"
+              aria-label="라디오 브라우저로 열기 (블투제어)"
+              onClick={openRadioInBrowser}
               className="btn-depth mt-3 flex w-full items-center justify-center rounded-full bg-[var(--accent)] px-3 py-2.5 text-[13px] font-bold text-[var(--on-accent)]"
             >
-              🌐 라디오 브라우저로 열기
+              🌐 라디오 브라우저로 열기 (블투제어)
             </a>
           </div>
 

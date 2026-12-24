@@ -278,7 +278,14 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v72";
+const APP_VERSION = "v73";
+
+// 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
+// 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
+const RADIO_BLUEPRINT_URL =
+  "https://forsys02.github.io/saebyeog-dj-radio-blueprint/";
+const RADIO_REPO_URL =
+  "https://github.com/forsys02/saebyeog-dj-radio-blueprint";
 
 // 설정의 「라디오 브라우저로 열기 (블투제어)」 링크. 휴대폰 브라우저에서
 // 열면 블루투스 다음곡 키(nexttrack 핸들러)가 동작해서 붙인 버튼이다.
@@ -459,6 +466,11 @@ export function App() {
     "idle" | "copied" | "failed"
   >("idle");
   const inviteCopyTimerRef = useRef<number | null>(null);
+  // 배포주소 복사 상태. 초대코드와 따로 둬 서로 피드백이 섞이지 않는다.
+  const [blueprintCopyState, setBlueprintCopyState] = useState<
+    "idle" | "copied" | "failed"
+  >("idle");
+  const blueprintCopyTimerRef = useRef<number | null>(null);
   // 브라우저 열기를 눌렀는데 화면이 그대로면(앱이 intent까지
   // 막은 경우) 주소 복사·기본 브라우저 버튼 쌍을 보여준다.
   // 평소에는 공간을 차지하지 않는다.
@@ -578,6 +590,18 @@ export function App() {
     inviteCopyTimerRef.current = window.setTimeout(() => {
       setInviteCopyState("idle");
       inviteCopyTimerRef.current = null;
+    }, 2500);
+  };
+  // 배포주소 복사.
+  const copyBlueprintUrl = async () => {
+    const copied = await copyText(RADIO_BLUEPRINT_URL);
+    setBlueprintCopyState(copied ? "copied" : "failed");
+    if (blueprintCopyTimerRef.current !== null) {
+      window.clearTimeout(blueprintCopyTimerRef.current);
+    }
+    blueprintCopyTimerRef.current = window.setTimeout(() => {
+      setBlueprintCopyState("idle");
+      blueprintCopyTimerRef.current = null;
     }, 2500);
   };
   // 브라우저 열기 클릭 뒤 화면이 앱 밖으로 나갔는지 본다.
@@ -7126,9 +7150,69 @@ export function App() {
             </button>
           )}
 
-          {/* 설정 최하단: 제작자 초대코드. 코드 카드를 터치하면
-              코드만 복사된다. */}
-          <div className="mt-6 rounded-3xl bg-[var(--accent-soft)] px-4 py-4">
+          {/* 설정 하단: 배포주소 카드가 초대 광고 바로 위에 한
+              단위로 붙는다. 기능 카드 사이에 끼우지 않는다. */}
+          <div className="mt-6 rounded-3xl bg-[var(--warm-soft)] px-4 py-4">
+            <p className="text-[13px] font-bold">
+              📻 새벽 DJ 라디오 설치 주소
+            </p>
+            <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
+              친구에게 이 주소를 주고 자기 Muse에게
+              &ldquo;설치해줘&rdquo;라고 하면 돼요.
+            </p>
+            <p className="mt-3 break-all rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] font-medium leading-relaxed">
+              {RADIO_BLUEPRINT_URL}
+            </p>
+            <div className="mt-2 flex gap-2">
+              <a
+                href={RADIO_BLUEPRINT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="새벽 DJ 라디오 설치 주소 새 탭으로 열기"
+                className="btn-depth flex min-h-9 flex-1 items-center justify-center rounded-full bg-[var(--surface)] px-3 py-2 text-[12px] font-bold"
+              >
+                설치 주소 열기 ↗
+              </a>
+              <button
+                type="button"
+                aria-label="새벽 DJ 라디오 설치 주소 복사하기"
+                onClick={() => void copyBlueprintUrl()}
+                className="min-h-9 flex-1 rounded-full bg-[var(--surface)] px-3 py-2 text-[12px] font-bold"
+              >
+                <span aria-live="polite">
+                  {blueprintCopyState === "copied"
+                    ? "✓ 복사됐어요"
+                    : blueprintCopyState === "failed"
+                      ? "복사가 막혔어요"
+                      : "주소 복사"}
+                </span>
+              </button>
+            </div>
+            {blueprintCopyState === "failed" && (
+              <p
+                aria-live="polite"
+                className="mt-1.5 text-[11px] font-medium text-[var(--dim)]"
+              >
+                위 주소를 길게 눌러 복사해 주세요.
+              </p>
+            )}
+            <p className="mt-3 text-[11px] font-medium text-[var(--dim)]">
+              GitHub 저장소
+            </p>
+            <a
+              href={RADIO_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="새벽 DJ 라디오 GitHub 저장소 새 탭으로 열기"
+              className="mt-0.5 block break-all text-[12px] font-medium leading-relaxed text-[var(--accent)] underline underline-offset-2"
+            >
+              {RADIO_REPO_URL}
+            </a>
+          </div>
+
+          {/* 설정 최하단: 제작자 초대코드 광고. 코드 카드를
+              터치하면 코드만 복사된다. 항상 맨 마지막이다. */}
+          <div className="mt-3 rounded-3xl bg-[var(--accent-soft)] px-4 py-4">
             <p className="text-[13px] font-bold">💌 잘 쓰고 계신가요?</p>
             <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
               초대코드 등록하면 10억 토큰을 받을 수 있어요. 가입 후

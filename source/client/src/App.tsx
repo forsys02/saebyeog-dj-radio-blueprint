@@ -278,7 +278,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v73";
+const APP_VERSION = "v74";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -298,24 +298,28 @@ const RADIO_REPO_URL =
 // WebView가 가로채지 않고 조용히 막힌다(shouldOverrideUrlLoading은
 // 최상위 프레임 이동에만 온다).
 // 그래서 v72는 안드로이드 앱 WebView로 보이는 경우 링크 자체를
-// 크롬 지정 intent 주소로 만들고 target=_top으로 최상위 이동시켜
-// 앱이 intent를 받아 크롬을 열게 한다. 이미 실제 브라우저(크롬·
-// 삼성·웨일 등)면 평소 target=_blank 링크 그대로라 듣던 방송이
-// 끊기지 않는다. 그래도 안 열리면(눌렀는데 화면이 그대로면)
-// 주소 복사·기본 브라우저 열기 버튼 쌍이 아래에 나타난다.
+// 크롬 지정 intent 주소로 만들고 target=_top으로 최상위 이동시켰는데,
+// 실기기(S23 FE, 2026-12-25 신고 캡처)에서는 뮤즈 앱이 그 intent
+// 주소를 앱 안 빈 페이지로 열어버리고 끝났다. intent:// 스킴은
+// 크롬이 웹페이지 안에서 해석해 주는 문법이라, 앱이 그냥
+// ACTION_VIEW로 던지면 받는 앱이 하나도 없다(실기기 조회:
+// intent://는 "No activities found").
+// v74는 크롬이 직접 받는 googlechrome://navigate?url= 스킴으로
+// 바꾼다. 이 스킴은 크롬(과 웨일)이 인텐트 필터로 등록해 둬서
+// 앱이 외부 링크로 던지면 크롬이 라디오 주소를 열고, target도
+// _top(셸 화면을 빈 페이지로 교체)이 아니라 평소 외부 링크와
+// 같은 _blank로 둔다. 이미 실제 브라우저(크롬·삼성·웨일 등)면
+// 평소 target=_blank 링크 그대로라 듣던 방송이 끊기지 않는다.
+// 그래도 안 열리면(눌렀는데 화면이 그대로면) 주소 복사·기본
+// 브라우저 열기 버튼 쌍이 아래에 나타난다.
 const RADIO_BROWSER_URL =
   "https://muse.ai/library/artifacts/saebyeog-dj-radio";
 const RADIO_BROWSER_FALLBACK = encodeURIComponent(RADIO_BROWSER_URL);
 const RADIO_CHROME_INTENT_URL =
-  "intent://muse.ai/library/artifacts/saebyeog-dj-radio" +
-  "#Intent;scheme=https;action=android.intent.action.VIEW;" +
-  "category=android.intent.category.BROWSABLE;" +
-  `package=com.android.chrome;S.browser_fallback_url=${RADIO_BROWSER_FALLBACK};end`;
-const RADIO_GENERIC_INTENT_URL =
-  "intent://muse.ai/library/artifacts/saebyeog-dj-radio" +
-  "#Intent;scheme=https;action=android.intent.action.VIEW;" +
-  "category=android.intent.category.BROWSABLE;" +
-  `S.browser_fallback_url=${RADIO_BROWSER_FALLBACK};end`;
+  `googlechrome://navigate?url=${RADIO_BROWSER_FALLBACK}`;
+// 폴백 「기본 브라우저로 열기」는 크롬 스킴이 실패했을 때(크롬이
+// 없을 때) 일반 https 주소를 새 탭으로 여는 쪽으로 둔다. 예전
+// 패키지 없는 intent:// 주소는 받는 앱이 없어 같은 빈 화면이 된다.
 
 // 안드로이드인데 실제 브라우저가 아닌 경우 = 앱 안 WebView로 본다.
 // 실제 크롬은 UA에 Version/4.0·wv 표식이 없고, 삼성·웨일·엣지·
@@ -6685,7 +6689,7 @@ export function App() {
                   ? RADIO_CHROME_INTENT_URL
                   : RADIO_BROWSER_URL
               }
-              target={isAndroidAppWebView() ? "_top" : "_blank"}
+              target="_blank"
               rel="noopener noreferrer"
               aria-label="라디오 브라우저로 열기 (블투제어)"
               onClick={watchBrowserOpen}
@@ -6709,8 +6713,8 @@ export function App() {
                 </button>
                 {/Android/i.test(navigator.userAgent) && (
                   <a
-                    href={RADIO_GENERIC_INTENT_URL}
-                    target="_top"
+                    href={RADIO_BROWSER_URL}
+                    target="_blank"
                     rel="noopener noreferrer"
                     aria-label="기본 브라우저로 열기"
                     onClick={watchBrowserOpen}

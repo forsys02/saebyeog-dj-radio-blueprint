@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>새벽 DJ 라디오 — 복제 설계도 (v73)</title>
+<title>새벽 DJ 라디오 — 복제 설계도 (v74)</title>
 <style>
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;background:#faf6f0;color:#2b2622;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Malgun Gothic','Apple SD Gothic Neo',sans-serif;font-size:16px;line-height:1.75;word-break:keep-all;overflow-wrap:break-word}
@@ -63,7 +63,7 @@ body{background:linear-gradient(180deg,#fff7ea 0,#fdf3f7 340px,#faf6f0 720px)!im
 </style>
 
 <section class="hero">
-<span class="badge">🌅 개인 AI 라디오 · 복제 설계도 v73</span>
+<span class="badge">🌅 개인 AI 라디오 · 복제 설계도 v74</span>
 <h1>새벽 DJ 라디오</h1>
 <p>DJ가 목소리로 멘트하고 전곡을 틀어주는, 뮤즈 안에서 돌아가는 나만의 방송국이에요.
 신청곡·주제·가사·PD 채팅까지 — 아래 순서면 누구나 자기 계정에 똑같이 만들 수 있어요.</p>
@@ -89,7 +89,7 @@ body{background:linear-gradient(180deg,#fff7ea 0,#fdf3f7 340px,#faf6f0 720px)!im
    - 한 파일 번들: https://raw.githubusercontent.com/forsys02/saebyeog-dj-radio-blueprint/main/source-bundle.json
    - 파일별 소스: https://github.com/forsys02/saebyeog-dj-radio-blueprint/tree/main/source
    - 해시 매니페스트: https://raw.githubusercontent.com/forsys02/saebyeog-dj-radio-blueprint/main/MANIFEST.json
-   - 버전 기준은 MANIFEST.json의 packageVersion·blueprintVersion(현재 v73)과 소스 번들 해시 대조 결과다. 페이지 배지·제목 표시가 뒤처져 보여도 MANIFEST와 번들 해시가 일치하면 묻지 말고 그 버전으로 설치·업그레이드 진행해줘. 멈추는 경우는 MANIFEST와 번들 해시가 서로 다를 때만이다.
+   - 버전 기준은 MANIFEST.json의 packageVersion·blueprintVersion(현재 v74)과 소스 번들 해시 대조 결과다. 페이지 배지·제목 표시가 뒤처져 보여도 MANIFEST와 번들 해시가 일치하면 묻지 말고 그 버전으로 설치·업그레이드 진행해줘. 멈추는 경우는 MANIFEST와 번들 해시가 서로 다를 때만이다.
    - 설계도(스크린샷·동작 설명): https://forsys02.github.io/saebyeog-dj-radio-blueprint/
 
 2. 번들의 files를 경로 그대로 풀어 새 인터랙티브 Space(서버 액션·DB가 있는 fullstack)를 만들어줘.
@@ -115,7 +115,7 @@ body{background:linear-gradient(180deg,#fff7ea 0,#fdf3f7 340px,#faf6f0 720px)!im
    - 멀티기기 싱크 버튼·기능 없음(v43에서 제거, 다시 만들지 마). 가사 흐르기 stop은 유지
    - 모바일 채팅 입력 시 키보드가 올라와도 멘트 피드와 입력창이 겹치지 않음(v44 수정, 되돌리지 마)
    - 화면 꺼짐·홈 이동 상태에서도 멘트 음성과 곡 전환이 끊기지 않게 배경재생 보강(v45, 되돌리지 마)
-   - 가사 길이 매칭(v50)·끝기준 역산(v51)·흐르기 두 옵션(v52)·화면보기(v53)·방송시작 멘트 스킵 차단(v54)·PD 분류와 대기중 자동시작·오프닝 패드·저장됨 표시(v55)·오프닝 배경음/시그널음(v56·v57)·블루투스 다음곡 키(v58)·폰트 자동확대 차단(v59)·준비분 재사용(v60)·멘트 소재 다양화(v61)·브라우저로 열기(v62)·이전 멘트 누출 차단(v63)·초대코드 터치 복사(v64)·제작자 초대코드 내장(v68)·멘트 스킵 전수 수정(v69)·브라우저 열기 intent 전환·라벨 (블투제어)(v70)·설정 제목 버전 표시(v71)·브라우저 열기 최상위 intent+폴백 버튼 쌍·오디오 포커스(v72)·설정 하단 초대 광고 위 배포주소 카드(v73) — 되돌리지 마
+   - 가사 길이 매칭(v50)·끝기준 역산(v51)·흐르기 두 옵션(v52)·화면보기(v53)·방송시작 멘트 스킵 차단(v54)·PD 분류와 대기중 자동시작·오프닝 패드·저장됨 표시(v55)·오프닝 배경음/시그널음(v56·v57)·블루투스 다음곡 키(v58)·폰트 자동확대 차단(v59)·준비분 재사용(v60)·멘트 소재 다양화(v61)·브라우저로 열기(v62)·이전 멘트 누출 차단(v63)·초대코드 터치 복사(v64)·제작자 초대코드 내장(v68)·멘트 스킵 전수 수정(v69)·브라우저 열기 intent 전환·라벨 (블투제어)(v70)·설정 제목 버전 표시(v71)·브라우저 열기 최상위 intent+폴백 버튼 쌍·오디오 포커스(v72)·설정 하단 초대 광고 위 배포주소 카드(v73)·브라우저 열기 크롬 직행 googlechrome 스킴+https 폴백(v74) — 되돌리지 마
    - 기기 음성(기계소리) 금지 — 서버 음성 6종+끄기만. MediaSession/알림바/무음 루프 금지(배경재생이 깨짐, 단 v58 nexttrack 핸들러 하나만 예외 — 핸폰 브라우저 블루투스 다음곡용)
 
 5. 설치 후 실제로 눌러 검증해줘.
@@ -126,7 +126,7 @@ body{background:linear-gradient(180deg,#fff7ea 0,#fdf3f7 340px,#faf6f0 720px)!im
    - 홈 화면·화면 꺼짐 상태에서 배경재생 유지
    - 화면을 설계도 스크린샷과 대조해 모양이 같은지 확인
 
-6. 완료 보고에 패키지 버전(v73), 파일 해시 대조 결과, 검증한 항목과 확인 못 한 항목을 적어줘.</pre>
+6. 완료 보고에 패키지 버전(v74), 파일 해시 대조 결과, 검증한 항목과 확인 못 한 항목을 적어줘.</pre>
 </section>
 <script>
 document.getElementById('installPromptCopyBtn').addEventListener('click', async () => {
@@ -1850,4 +1850,5 @@ document.getElementById('inviteCode').addEventListener('click', async () => {
 <section><h2>v71 설정 제목 옆 버전 표시 (2026-12-23)</h2><ul><li>설정 메뉴를 열면 고정 제목 「방송 설정」 옆에 작은 글자로 현재 버전(예: v71)을 간략히 표시한다. 스크롤해도 제목이 고정돼 있어 항상 보인다.</li><li>버전은 클라이언트 상수(APP_VERSION) 하나로 두고, 기능을 고칠 때마다 이 숫자와 설계도·복제 패키지 버전을 함께 올린다. 지금 보고 있는 라디오가 몇 버전인지 설정만 열면 바로 알 수 있게 하기 위해서다.</li><li>복제 패키지: 클라이언트 코드 변경이라 v71 소스로 재생성해 공개했다. 제작자 초대코드 내장을 유지했고, 개인정보 스캔(초대코드 제외) 0건, 소스 40개 해시·번들 디코드 일치, zip 46개 항목 무결성을 확인했다.</li><li>설계도는 공식 주소 https://forsys02.github.io/saebyeog-dj-radio-blueprint/ 에 동기화한다. (로컬·공개 v71)</li></ul><h3>v71 완성 판정</h3><ul><li>[x] 설정 팝업 제목 「방송 설정」 옆에 버전 v71이 작은 글자로 표시된다. (프로브 스크린샷 확인)</li><li>[x] 버전 상수(APP_VERSION)를 기능 수정 때마다 함께 올리는 규칙을 설계도에 적었다.</li><li>[x] 복제 패키지를 v71 소스로 재생성해 교체. (공개본 v71 — 버전 표시 포함)</li></ul></section>
 <section><h2>v72 브라우저 열기 수정 + 오디오 포커스 (2026-12-23)</h2><ul><li>브라우저 열기 수정: 안드로이드 앱 WebView로 보이면 링크 자체가 크롬 지정 intent 주소가 되어 target=_top 최상위 이동으로 연다. 그래도 안 열리면 주소 복사·기본 브라우저로 열기 버튼 쌍이 폴백으로 나타난다.</li><li>오디오 포커스: 방송 시작·재생 재개·직접 재생 탭(사용자 제스처) 안에서 audioSession playback + MediaSession 메타데이터·재생 상태를 걸어 다른 플레이어·카플레이 재생을 멈추게 한다. 액션 핸들러는 nexttrack 하나만 유지한다(play/pause 핸들러·알림바·무음 루프 재도입 금지, 배경재생 보호).</li><li>설정 제목 옆 버전 표시는 v72다(APP_VERSION).</li><li>복제 패키지: 클라이언트 코드 변경이라 v72 소스로 재생성해 공개했다. 제작자 초대코드 내장을 유지했고, 개인정보 스캔(초대코드 제외) 0건, 소스 40개 해시·번들 디코드 일치, zip 46개 항목 무결성을 확인했다.</li><li>설계도는 공식 주소 https://forsys02.github.io/saebyeog-dj-radio-blueprint/ 에 동기화한다. (로컬·공개 v72)</li></ul><h3>v72 완성 판정</h3><ul><li>[x] 안드로이드 앱 WebView에서 브라우저 열기 링크가 크롬 지정 intent 주소 + target=_top 최상위 이동이다. (코드 확인, 실기기 열림 확인 대기)</li><li>[x] 안 열릴 때 주소 복사·기본 브라우저로 열기 버튼 쌍 폴백이 나타난다. (코드 확인, 실기기 확인 대기)</li><li>[x] 방송 시작·재생 재개·직접 재생 탭 안에서 audioSession playback + MediaSession 메타데이터·재생 상태를 건다. 핸들러는 nexttrack 하나만이다. (코드 확인, 다른 플레이어·카플레이 멈춤 실기기 확인 대기)</li><li>[x] 설정 팝업 제목 옆 버전이 v72다.</li><li>[x] 복제 패키지를 v72 소스로 재생성해 교체. (공개본 v72)</li></ul></section>
 <section><h2>v73 설정 하단 배포주소 카드 (2026-12-24)</h2><ul><li>설정 팝업 최하단 제작자 초대코드 광고 카드 바로 위에 「📻 새벽 DJ 라디오 설치 주소」 카드를 한 단위로 둔다. 기능 카드 사이에 끼우지 않고, 초대 광고는 항상 맨 마지막이다.</li><li>카드에는 배포주소 https://forsys02.github.io/saebyeog-dj-radio-blueprint/ 를 표시하고 새 탭 열기·주소 복사 버튼(복사 성공/실패 피드백)을 둔다. 친구가 이 주소를 자기 Muse에게 주고 "설치해줘"라고 하면 된다.</li><li>같은 카드에 GitHub 저장소 주소 https://github.com/forsys02/saebyeog-dj-radio-blueprint 를 병기한다.</li><li>설정 제목 옆 버전 표시는 v73이다(APP_VERSION). 방송·재생 동작은 바꾸지 않는다.</li><li>복제 패키지: 클라이언트 코드 변경이라 v73 소스로 재생성해 공개했다. 제작자 초대코드 내장을 유지했고, 소스 40개 해시·번들 디코드 일치, zip 46개 항목 무결성을 확인했다.</li><li>설계도는 공식 주소 https://forsys02.github.io/saebyeog-dj-radio-blueprint/ 에 동기화한다. (로컬·공개 v73)</li></ul><h3>v73 완성 판정</h3><ul><li>[x] 설정 최하단 초대 광고 바로 위에 배포주소 카드가 있고 초대 광고가 맨 마지막이다.</li><li>[x] 배포주소 표시·새 탭 열기·주소 복사 버튼이 동작한다. (프로브 확인, 외부 링크 실제 새 탭 이동은 미확인)</li><li>[x] GitHub 저장소 주소가 같은 카드에 병기돼 있다.</li><li>[x] 설정 팝업 제목 옆 버전이 v73이다.</li><li>[x] 복제 패키지를 v73 소스로 재생성해 교체. (공개본 v73)</li></ul></section>
+<section><h2>v74 브라우저 열기 크롬 직행 (2026-12-25)</h2><ul><li>설정 「라디오 브라우저로 열기 (블투제어)」가 intent:// 주소를 받는 앱이 없어 앱 안 빈 페이지로 끝나던 문제를 고쳤다.</li><li>안드로이드 앱에서는 크롬이 직접 받는 googlechrome://navigate?url= 주소로 새 탭을 연다.</li><li>폴백 「기본 브라우저로 열기」는 깨진 intent:// 대신 일반 https 주소로 연다.</li><li>설정 제목 옆 버전 표시는 v74이다(APP_VERSION). 방송·재생 동작은 바꾸지 않는다.</li><li>복제 패키지: 클라이언트 코드 변경이라 v74 소스로 재생성해 공개했다. 제작자 초대코드 내장을 유지했다.</li><li>설계도는 공식 주소 https://forsys02.github.io/saebyeog-dj-radio-blueprint/ 에 동기화한다. (로컬·공개 v74)</li></ul><h3>v74 완성 판정</h3><ul><li>[x] 브라우저 열기가 intent:// 빈 페이지로 끝나지 않고 크롬 직행 주소로 연다. (실기기 스킴 수신 확인, S23 FE 직접 탭은 미확인)</li><li>[x] 폴백 버튼이 https 주소로 연다.</li><li>[x] 설정 팝업 제목 옆 버전이 v74이다.</li><li>[x] 복제 패키지를 v74 소스로 재생성해 교체. (공개본 v74)</li></ul></section>
 </html>

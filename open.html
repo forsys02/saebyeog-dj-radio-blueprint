@@ -22,10 +22,13 @@
   // 가로채이지 않고 브라우저 탭 안에 머문다.
   if (/Android/i.test(navigator.userAgent) && params.get("stage") !== "2") {
     var ua = navigator.userAgent;
-    var pkg = "", comp = "";
+    var pkg = "", comp = "", action = "android.intent.action.VIEW";
     if (/SamsungBrowser\//.test(ua)) {
       pkg = "com.sec.android.app.sbrowser";
-      comp = "com.sec.android.app.sbrowser/.SBrowserMainActivity";
+      comp = "";
+      // 삼성 커스텀탭은 VIEW 인텐트를 내부 이동으로 삼키지만, 외부 앱용
+      // 전용 액션은 삼성 브라우저 전체 앱으로 연다.
+      action = "android.intent.action.SBROWSER_VIEW_FOR_EXTERNAL_APP";
     } else if (/Whale\//.test(ua)) pkg = "com.naver.whale";
     else if (/EdgA\//.test(ua)) pkg = "com.microsoft.emmx";
     else if (/Firefox\//.test(ua)) pkg = "org.mozilla.firefox";
@@ -37,7 +40,7 @@
     var self = "forsys02.github.io/saebyeog-dj-radio-blueprint/open.html" +
       "?url=" + encodeURIComponent(target) + "&stage=2";
     var intent = "intent://" + self +
-      "#Intent;scheme=https;action=android.intent.action.VIEW;" +
+      "#Intent;scheme=https;action=" + action + ";" +
       "category=android.intent.category.BROWSABLE;" +
       (pkg ? "package=" + pkg + ";" : "") +
       (comp ? "component=" + comp + ";" : "") +

@@ -278,7 +278,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v74";
+const APP_VERSION = "v77";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -315,8 +315,11 @@ const RADIO_REPO_URL =
 const RADIO_BROWSER_URL =
   "https://muse.ai/library/artifacts/saebyeog-dj-radio";
 const RADIO_BROWSER_FALLBACK = encodeURIComponent(RADIO_BROWSER_URL);
-const RADIO_CHROME_INTENT_URL =
-  `googlechrome://navigate?url=${RADIO_BROWSER_FALLBACK}`;
+// v77: 뮤즈앱 셸은 googlechrome 같은 비-http 스킴을 막고, muse.ai
+// https는 앱 내부 이동으로 가로챈다(퀀텀6 실측). 외부 https는
+// 브라우저 커스텀탭으로 열리므로 설계도 사이트 open.html 경유로 연다.
+const RADIO_OPEN_URL =
+  `https://forsys02.github.io/saebyeog-dj-radio-blueprint/open.html?url=${RADIO_BROWSER_FALLBACK}`;
 // 폴백 「기본 브라우저로 열기」는 크롬 스킴이 실패했을 때(크롬이
 // 없을 때) 일반 https 주소를 새 탭으로 여는 쪽으로 둔다. 예전
 // 패키지 없는 intent:// 주소는 받는 앱이 없어 같은 빈 화면이 된다.
@@ -328,6 +331,9 @@ const RADIO_CHROME_INTENT_URL =
 function isAndroidAppWebView(): boolean {
   const ua = navigator.userAgent;
   if (!/Android/i.test(ua)) return false;
+  // v76: 뮤즈앱 웹뷰 UA는 실제 크롬과 같은 모양이라 UA만으론 못 가른다.
+  // iframe 임베드면 앱 웹뷰로 본다.
+  if (window.parent !== window) return true;
   if (/SamsungBrowser|Whale|EdgA|OPR\/|Firefox/i.test(ua)) return false;
   if (
     /Chrome\/\d+/i.test(ua) &&
@@ -1305,6 +1311,69 @@ export function App() {
     }
   }, []);
 
+  // 멘트 청크 합성 클라이언트 single-flight/캐시(v75). 프리페치
+  // 중 미리 합성한 청크와 멘트 재생 때 요구하는 청크가 같은
+  // 텍스트+목소리면 한 번만 부르고, 완성된 청크 음성은 미리
+  // 디코딩해 둬 청크 간격을 줄인다. 실패는 캐시에 남기지 않아
+  // 재생 차례에 다시 시도할 수 있다.
+  const mentChunkUrlCacheRef = useRef(
+    new Map<string, Promise<string | null>>(),
+  );
+  const synthesizeMentChunkClient = useCallback(
+    (chunk: string, voice: ServerVoice): Promise<string | null> => {
+      const key = `${voice}\n${chunk}`;
+      const existing = mentChunkUrlCacheRef.current.get(key);
+      if (existing) return existing;
+      let promise!: Promise<string | null>;
+      promise = api
+        .synthesizeMentAudio({ text: chunk, voice, mode: "chunk" })
+        .then((r) => {
+          if (r.audioUrl) preloadMentAudio(r.audioUrl);
+          return r.audioUrl;
+        })
+        .catch(() => null)
+        .then((url) => {
+          if (!url && mentChunkUrlCacheRef.current.get(key) === promise) {
+            mentChunkUrlCacheRef.current.delete(key);
+          }
+          return url;
+        });
+      mentChunkUrlCacheRef.current.set(key, promise);
+      while (mentChunkUrlCacheRef.current.size > 24) {
+        const oldest = mentChunkUrlCacheRef.current.keys().next().value;
+        if (oldest === undefined || oldest === key) break;
+        mentChunkUrlCacheRef.current.delete(oldest);
+      }
+      return promise;
+    },
+    [preloadMentAudio],
+  );
+
+  // 프리페치 구간이 도착하면 곡이 흐르는 동안 멘트 청크를 전부
+  // 병렬 합성·디코딩해 둔다. 구간 반환이 전체 합성을 기다리지
+  // 않으므로(v75), 이 준비가 곡 종료 시점 첫 소리를 보장한다.
+  const prepareMentChunks = useCallback(
+    (segment: Segment) => {
+      if (segment.audioUrl || !segment.mentChunks.length) return;
+      const voice =
+        segment.voice && SERVER_VOICES.some((v) => v.id === segment.voice)
+          ? (segment.voice as ServerVoice)
+          : serverVoice();
+      if (!voice) return;
+      segment.mentChunks.forEach((chunk, i) => {
+        const known = segment.mentChunkAudioUrls[i];
+        if (known) {
+          preloadMentAudio(known);
+          return;
+        }
+        void synthesizeMentChunkClient(chunk, voice).then((url) => {
+          if (url) segment.mentChunkAudioUrls[i] = url;
+        });
+      });
+    },
+    [preloadMentAudio, serverVoice, synthesizeMentChunkClient],
+  );
+
   // 전곡 음원 바이트를 미리 받아 objectURL로 들고 있는다. 멘트 끝난
   // 뒤에 src를 걸고 네트워크 버퍼링을 기다리는 틈을 없앤다. 다 받기
   // 전에 재생 시점이 오면 원본 URL로 스트리밍 재생한다(기다리지 않음).
@@ -1435,13 +1504,20 @@ export function App() {
     [preloadSongBytes],
   );
 
-  // 다음 멘트 준비 시작. 곡 재생 시작과 동시에 호출되는 것이 기본이고,
-  // 1초 인터벌이 안전망(실패 재시도·일시정지 후 재개)으로
-  // 같은 함수를 부른다. 이미 준비됐거나 준비 중이면 아무것도 안 한다.
+  // 다음 멘트 준비 시작. v75부터 멘트 첫 소리가 나가는 순간
+  // (곡 재생 시작보다 멘트 길이만큼 일찍) 시작하고, 곡 재생
+  // 시작·1초 인터벌이 안전망으로 같은 함수를 부른다. 이미
+  // 준비됐거나 준비 중이면 아무것도 안 한다. 멘트 단계에서는
+  // 지금 구간에 곡이 있을 때만 다음을 준비한다(곡 없는 채팅
+  // 답장 뒤 복귀 곡과 겹치지 않게).
   const startPrefetch = useCallback(
     (force = false) => {
       if (!broadcastingRef.current) return;
-      if (phaseRef.current !== "song") return;
+      if (phaseRef.current === "ment") {
+        if (!currentSegmentRef.current?.songTitle) return;
+      } else if (phaseRef.current !== "song") {
+        return;
+      }
       if (nextPreparingRef.current) return;
       // PD 답장이 신청곡 접수·주제 변경일 수 있어, 답장이 올
       // 때까지는 옛 방향으로 다음 멘트를 새로 준비하지 않는다.
@@ -1524,6 +1600,9 @@ export function App() {
           fallbackPrefetchRef.current = null;
           setNextMentState("준비 완료");
           if (segment.audioUrl) preloadMentAudio(segment.audioUrl, segment.audioBlobKey);
+          // 전체 음성이 아직이면 청크를 곡 재생 중에 미리 합성·
+          // 디코딩해 둔다(v75). 곡 종료 시 첫 청크가 바로 나간다.
+          prepareMentChunks(segment);
           // 서버 다운로드가 실패로 끝났어도 여기서 다시 시도한다.
           // 현재 곡이 흐르는 동안 대체 후보까지 겹쳐 받아 두면
           // 멘트 뒤에 30초 미리듣기로 떨어지지 않는다.
@@ -1545,7 +1624,7 @@ export function App() {
       })();
       prefetchPromiseRef.current = promise;
     },
-    [ensureCriteria, preloadMentAudio, prepareSongAudio],
+    [ensureCriteria, preloadMentAudio, prepareMentChunks, prepareSongAudio],
   );
 
   // 페이지 열 때 전곡을 미리 호출해 둔다. 마지막 곡과 저장한 곡은
@@ -1902,6 +1981,7 @@ export function App() {
       el.onerror = null;
       el.onloadedmetadata = null;
       el.oncanplay = null;
+      el.onplaying = null;
       el.removeAttribute("src");
       // src 속성만 지우면 이미 실린 이전 멘트 음원이 요소 안에
       // 그대로 남아(currentSrc·readyState·duration이 옛 값),
@@ -2002,6 +2082,12 @@ export function App() {
         // 무음인 음성 파일은 잘린 것으로 보고 실패로 돌려,
         // 위쪽이 음성을 다시 만들어 멘트를 건너뛰지 않게 한다.
         expectedMinSec?: number;
+        // 첫 소리가 실제로 나가는 순간 한 번 부른다(v75 계측·
+        // 다음 구간 프리페치 조기 시작용).
+        onSoundStart?: () => void;
+        // 청크 체인 재생에서는 청크마다 진행바 길이를 갈아
+        // 끼우지 않는다(전체 멘트 추정 길이를 유지).
+        keepProgress?: boolean;
       },
     ): Promise<"ok" | "blocked" | "failed" | "interrupted"> => {
       stopMentAudio({ keepPause: !!opts?.respectPause });
@@ -2237,7 +2323,8 @@ export function App() {
           };
           ctx.onstatechange = stateHandler;
           src.start(ctx.currentTime + leadInSec, 0);
-          if (phaseRef.current === "ment") {
+          opts?.onSoundStart?.();
+          if (phaseRef.current === "ment" && !opts?.keepProgress) {
             // 글자 수 추정치가 아니라 실제 음성 길이를 표시한다.
             setProgress({ cur: 0, dur: readyBuffer.duration });
           }
@@ -2269,7 +2356,11 @@ export function App() {
             }
             stalledChecks = 0;
             progressChecks += 1;
-            if (progressChecks >= 4 && phaseRef.current === "ment") {
+            if (
+              progressChecks >= 4 &&
+              phaseRef.current === "ment" &&
+              !opts?.keepProgress
+            ) {
               progressChecks = 0;
               setProgress({
                 cur: Math.min(
@@ -2346,6 +2437,7 @@ export function App() {
               if (stale()) v = "interrupted";
               if (progressTimer) window.clearInterval(progressTimer);
               if (waitTimer) window.clearTimeout(waitTimer);
+              audio.onplaying = null;
               mentResolveRef.current = null;
               mentPendingBeginRef.current = null;
               resolve(v);
@@ -2474,6 +2566,7 @@ export function App() {
               audio.oncanplay = null;
               if (
                 phaseRef.current === "ment" &&
+                !opts?.keepProgress &&
                 Number.isFinite(audio.duration) &&
                 audio.duration > 0
               ) {
@@ -2535,6 +2628,12 @@ export function App() {
                   pauseAwareTimeout(75000, () => finish("failed"));
                 }
                 stopIntroPad(1.2);
+                let soundStarted = false;
+                audio.onplaying = () => {
+                  if (soundStarted || done || stale()) return;
+                  soundStarted = true;
+                  opts?.onSoundStart?.();
+                };
                 // 방송 시작 터치로 풀어 둔 요소라 보통 바로 재생된다.
                 // 잠금 해제 play()와 겹쳐 한 번 거절돼도 짧게 쉬고
                 // 한 번 더 시도하고, 그래도 NotAllowedError일 때만
@@ -2661,10 +2760,49 @@ export function App() {
       opts?: {
         cacheKey?: string | null;
         respectPause?: boolean;
+        // v75 청크 계획과 프리페치 중 미리 합성한 청크 URL.
+        // 전체 음성이 없으면 첫 청크부터 재생하고 나머지는
+        // 병렬 합성해 이어 붙인다.
+        chunks?: string[];
+        chunkAudioUrls?: (string | null)[];
+        onFirstSound?: () => void;
       },
     ): Promise<"ok" | "blocked" | "failed" | "interrupted"> => {
       const choice = liveRef.current.voiceChoice;
       if (choice === "off") return "ok";
+      const speakStartedAt = Date.now();
+      let firstSoundAt: number | null = null;
+      let maxGapMs: number | null = null;
+      let prevChunkEndedAt: number | null = null;
+      const markSoundStart = () => {
+        const now = Date.now();
+        if (firstSoundAt === null) {
+          firstSoundAt = now;
+          opts?.onFirstSound?.();
+        } else if (prevChunkEndedAt !== null) {
+          const gap = now - prevChunkEndedAt;
+          maxGapMs = maxGapMs === null ? gap : Math.max(maxGapMs, gap);
+        }
+      };
+      const recordMetric = (
+        outcome: "ok" | "failed" | "blocked" | "interrupted",
+        chunkCount: number,
+        failedChunks: number,
+      ) => {
+        void api
+          .recordMentAudioMetric({
+            voice: choice,
+            textLen: text.length,
+            chunkCount,
+            firstSoundMs:
+              firstSoundAt === null ? null : firstSoundAt - speakStartedAt,
+            maxGapMs,
+            totalMs: Date.now() - speakStartedAt,
+            failedChunks,
+            outcome,
+          })
+          .catch(() => undefined);
+      };
       // 막힘 안내는 자동재생 정책에 실제로 막혔을 때만 띄운다.
       // 방송 시작 터치로 잠금을 풀어 둔 뒤의 로딩 실패는 터치
       // 안내가 아니라 음성을 다시 만들어 재생하는 쪽이 맞다.
@@ -2678,11 +2816,95 @@ export function App() {
           window.setTimeout(resolve, waitSec * 1000),
         );
       };
+      // 전체 음성이 없으면 청크 체인으로 튼다(v75). 청크 합성은
+      // 전부 병렬로 시작하고 첫 청크가 준비되는 즉시 재생한다.
+      // 기기 TTS로 대신 읽지 않으며, 청크가 재시도 뒤에도
+      // 실패하면 남은 멘트를 건너뛰고 곡으로 넘어간다.
+      if (!audioUrl) {
+        let chunks = (opts?.chunks ?? []).filter(Boolean);
+        if (!chunks.length) {
+          chunks = await api
+            .planMentAudio({ text })
+            .then((r) => r.chunks.filter(Boolean))
+            .catch(() => [] as string[]);
+        }
+        if (chunks.length) {
+          const chunkPromises = chunks.map((chunk, i) => {
+            const known = opts?.chunkAudioUrls?.[i];
+            return known
+              ? Promise.resolve<string | null>(known)
+              : synthesizeMentChunkClient(chunk, choice);
+          });
+          let failedChunks = 0;
+          if (!opts?.chunkAudioUrls?.[0]) {
+            setNotice("멘트 음성을 만드는 중…");
+          }
+          for (let i = 0; i < chunks.length; i++) {
+            const chunk = chunks[i] ?? "";
+            let url = await chunkPromises[i];
+            if (!url) {
+              setNotice("멘트 음성을 다시 만드는 중…");
+              url = await synthesizeMentChunkClient(chunk, choice);
+            }
+            if (!url) {
+              failedChunks += 1;
+              break;
+            }
+            setNotice("");
+            let result: "ok" | "blocked" | "failed" | "interrupted" =
+              "failed";
+            for (let attempt = 0; attempt < 2; attempt++) {
+              result = await playMentAudio(url, {
+                respectPause: opts?.respectPause,
+                expectedMinSec: expectedMentMinSec(chunk),
+                keepProgress: true,
+                forceElement: attempt === 1,
+                onSoundStart: markSoundStart,
+              });
+              if (result !== "failed" || attempt === 1) break;
+              // 재생에 실패한 청크 파일은 버리고 다시 만들어
+              // 채널을 바꿔 한 번 더 튼다.
+              mentChunkUrlCacheRef.current.delete(`${choice}\n${chunk}`);
+              setNotice("멘트 음성을 다시 만드는 중…");
+              const remade = await synthesizeMentChunkClient(chunk, choice);
+              if (!remade) break;
+              url = remade;
+              setNotice("");
+            }
+            if (result === "ok") {
+              prevChunkEndedAt = Date.now();
+              continue;
+            }
+            if (result === "interrupted") {
+              recordMetric("interrupted", chunks.length, failedChunks);
+              return "interrupted";
+            }
+            if (result === "blocked") {
+              recordMetric("blocked", chunks.length, failedChunks);
+              await handleBlocked();
+              return "blocked";
+            }
+            failedChunks += 1;
+            break;
+          }
+          if (failedChunks === 0) {
+            setNeedSoundTap(false);
+            setNotice("");
+            recordMetric("ok", chunks.length, 0);
+            return "ok";
+          }
+          setNotice(
+            `${voiceLabel(choice)} 음성을 재생하지 못했어요. 곡으로 넘어가요.`,
+          );
+          recordMetric("failed", chunks.length, failedChunks);
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+          return "failed";
+        }
+      }
       // 멘트 음성이 한 번 실패했다고 바로 곡으로 넘어가면
       // 방송 시작 첫 멘트가 스킵된 것처럼 들린다. 음성을
       // 다시 만들고 채널을 바꿔 가며 몇 번 더 시도한 뒤에야
-      // 곡으로 넘어간다. 구간 음성이 비어 있는 경우도 같은
-      // 재시도 흐름을 탄다(기계소리로 대신 읽지 않는다).
+      // 곡으로 넘어간다(기계소리로 대신 읽지 않는다).
       const expectedMinSec = expectedMentMinSec(text);
       let url = audioUrl;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -2706,23 +2928,28 @@ export function App() {
           setNotice("");
         }
         const result = await playMentAudio(url, {
-          ...opts,
+          cacheKey: opts?.cacheKey,
+          respectPause: opts?.respectPause,
           expectedMinSec,
           // 두 번째 시도부터는 요소 채널로 바꿔 본다.
           forceElement: attempt === 1,
+          onSoundStart: markSoundStart,
         });
         if (result === "ok") {
           setNeedSoundTap(false);
           setNotice("");
+          recordMetric("ok", 1, 0);
           return "ok";
         }
         if (result === "interrupted") {
           // 다른 멘트·종료·다음곡이 끼어든 것이다. 옛 재시도가
           // 새 멘트를 끊지 않게 그대로 물러나고, 방송 구간 쪽이
           // 자기 멘트를 다시 틀지 판단한다.
+          recordMetric("interrupted", 1, 0);
           return "interrupted";
         }
         if (result === "blocked") {
+          recordMetric("blocked", 1, 0);
           await handleBlocked();
           return "blocked";
         }
@@ -2735,10 +2962,11 @@ export function App() {
       setNotice(
         `${voiceLabel(choice)} 음성을 재생하지 못했어요. 곡으로 넘어가요.`,
       );
+      recordMetric("failed", 1, 1);
       await new Promise((resolve) => window.setTimeout(resolve, 1500));
       return "failed";
     },
-    [playMentAudio, setNeedSoundTap],
+    [playMentAudio, setNeedSoundTap, synthesizeMentChunkClient],
   );
 
   // ---------- 곡 재생 (YouTube 임베드 직접 사용, 외부 스크립트 없음) ----------
@@ -2921,6 +3149,8 @@ export function App() {
                   ready.segment.audioUrl,
                   ready.segment.audioBlobKey,
                 );
+              } else {
+                prepareMentChunks(ready.segment);
               }
               prepareSongAudio(
                 ready.segment.videoId,
@@ -3064,6 +3294,7 @@ export function App() {
     markDirectSounded,
     startPrefetch,
     preloadMentAudio,
+    prepareMentChunks,
   ]);
   const ensureSongAudioRef = useRef(ensureSongAudio);
   ensureSongAudioRef.current = ensureSongAudio;
@@ -3563,7 +3794,20 @@ export function App() {
       }
       if (segment.audioUrl) {
         preloadMentAudio(segment.audioUrl, segment.audioBlobKey);
+      } else {
+        // 전체 음성이 아직이면 청크 합성을 지금 전부 걸어 둔다.
+        // speak의 청크 호출과 single-flight로 합쳐진다.
+        prepareMentChunks(segment);
       }
+      // 다음 구간 프리페치는 곡 시작이 아니라 멘트 첫 소리
+      // 순간에 시작한다(v75). 멘트 길이만큼 준비 시간이 늘어난다.
+      let earlyPrefetchStarted = false;
+      const startEarlyPrefetch = () => {
+        if (earlyPrefetchStarted) return;
+        earlyPrefetchStarted = true;
+        if (run !== mentRunRef.current || !broadcastingRef.current) return;
+        if (segment.playSong && segment.songTitle) startPrefetch(true);
+      };
       setPlayerLabel("멘트 중");
       setProgress({
         cur: 0,
@@ -3573,6 +3817,7 @@ export function App() {
         "ok" | "blocked" | "failed" | "interrupted"
       > => {
         if (liveRef.current.voiceChoice === "off" && !opts?.forceMent) {
+          startEarlyPrefetch();
           await new Promise((resolve) => window.setTimeout(resolve, 500));
           return "ok";
         }
@@ -3582,6 +3827,7 @@ export function App() {
             cacheKey: segment.audioBlobKey,
             respectPause: true,
             expectedMinSec,
+            onSoundStart: startEarlyPrefetch,
           });
           if (result === "failed") {
             // 채널을 바꿔 한 번 더 틀고, 그래도 안 되면 음성을
@@ -3592,11 +3838,15 @@ export function App() {
               respectPause: true,
               expectedMinSec,
               forceElement: true,
+              onSoundStart: startEarlyPrefetch,
             });
           }
           if (result === "failed" && liveRef.current.voiceChoice !== "off") {
             return speak(segment.ment, null, segment.voiceError, {
               respectPause: true,
+              chunks: segment.mentChunks,
+              chunkAudioUrls: segment.mentChunkAudioUrls,
+              onFirstSound: startEarlyPrefetch,
             });
           }
           if (result === "blocked") {
@@ -3621,6 +3871,9 @@ export function App() {
         return speak(segment.ment, segment.audioUrl, segment.voiceError, {
           cacheKey: segment.audioBlobKey,
           respectPause: true,
+          chunks: segment.mentChunks,
+          chunkAudioUrls: segment.mentChunkAudioUrls,
+          onFirstSound: startEarlyPrefetch,
         });
       };
       let mentResult = await playSegmentMent();
@@ -3691,12 +3944,14 @@ export function App() {
       playMentAudio,
       playSong,
       preloadMentAudio,
+      prepareMentChunks,
       prepareSongAudio,
       segmentToSong,
       sendCommand,
       setMentPaused,
       setNeedSoundTap,
       speak,
+      startPrefetch,
       stopPreview,
     ],
     // closeLyrics는 ref와 setState만 읽는 안정적인 동작이다.
@@ -5395,6 +5650,8 @@ export function App() {
             topicKey: null,
             topicSummary: null,
             playSong: !!m.songTitle,
+            mentChunks: [],
+            mentChunkAudioUrls: [],
           },
           { forceMent: true },
         );
@@ -6686,7 +6943,7 @@ export function App() {
             <a
               href={
                 isAndroidAppWebView()
-                  ? RADIO_CHROME_INTENT_URL
+                  ? RADIO_OPEN_URL
                   : RADIO_BROWSER_URL
               }
               target="_blank"
@@ -6713,7 +6970,7 @@ export function App() {
                 </button>
                 {/Android/i.test(navigator.userAgent) && (
                   <a
-                    href={RADIO_BROWSER_URL}
+                    href={RADIO_OPEN_URL}
                     target="_blank"
                     rel="noopener noreferrer"
                     aria-label="기본 브라우저로 열기"
@@ -6773,6 +7030,23 @@ export function App() {
               ? "🔊 듣는 중…"
               : `🔊 ${voiceLabel(voiceChoice)} 목소리 미리듣기`}
           </button>
+          {state.data?.mentAudioStats && state.data.mentAudioStats.count > 0 && (
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+              멘트 첫 소리 평균{" "}
+              {state.data.mentAudioStats.avgFirstSoundMs === null
+                ? "-"
+                : `${(state.data.mentAudioStats.avgFirstSoundMs / 1000).toFixed(1)}초`}
+              {" · "}청크 간격 평균{" "}
+              {state.data.mentAudioStats.avgMaxGapMs === null
+                ? "-"
+                : `${(state.data.mentAudioStats.avgMaxGapMs / 1000).toFixed(1)}초`}
+              {" · "}실패율{" "}
+              {state.data.mentAudioStats.failureRate === null
+                ? "-"
+                : `${Math.round(state.data.mentAudioStats.failureRate * 100)}%`}
+              {` (최근 ${state.data.mentAudioStats.count}건)`}
+            </p>
+          )}
 
           <p className="mt-5 text-[13px] font-bold">🎵 방송 종류</p>
           <div className="mt-2 grid grid-cols-4 gap-1.5">

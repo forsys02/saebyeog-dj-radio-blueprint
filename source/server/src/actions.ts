@@ -1888,31 +1888,35 @@ export function mentSpeechText(text: string): string {
   return out || text.replace(/[()\[\]（）【】]/g, "").trim() || text;
 }
 
-// 음성 생성은 글자 수에 비례해 오래 걸린다(실측 2026-12-17:
-// 330자 멘트 한 번에 약 40초). 한 번의 privileged 요청에는
-// 30초 벽시계 예산이 있어, 긴 멘트를 통째로 맡기면 예산 초과로
-// 실패하고 멘트 없이 곡만 나간다. 그래서 멘트를 문장 단위
-// 조각(각 100자 이하)으로 나눠 병렬로 만들고 mp3 프레임을
-// 이어 붙인다. 조각이 그래도 실패하면 반으로 쪼개 다시 시도한다.
-const SPEECH_CHUNK_MAX = 100;
+// 음성 생성은 글자 수에 비례해 오래 걸린다(실측 2026-12-26:
+// 릴리 110자 약 24초, 260자 약 29초). 전체 합성이 끝나야 첫
+// 소리가 나오는 게 병목이라(v75), 읽어 주기의 빠른 로직을
+// 적용한다: 첫 문장(90자 이하 작은 첫 청크)을 먼저 합성해
+// 바로 재생을 시작하고, 나머지 청크는 병렬 합성해 이어
+// 붙인다. 한 번의 privileged 요청에는 30초 벽시계 예산이
+// 있어 긴 멘트를 통째로 맡기면 예산 초과로 실패하므로,
+// 나머지 청크도 110자 이하로 나눈다. 청크가 그래도 실패하면
+// 반으로 쪼개 다시 시도한다(synthesizeChunk).
+const FIRST_CHUNK_MAX = 90;
+const REST_CHUNK_MAX = 110;
 
-function splitSpeechChunks(text: string): string[] {
+function splitSpeechChunks(text: string, max: number): string[] {
   const sentences = text
     .split(/(?<=[.!?…])\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
   const pieces: string[] = [];
   for (const sentence of sentences.length ? sentences : [text]) {
-    if (sentence.length <= SPEECH_CHUNK_MAX) {
+    if (sentence.length <= max) {
       pieces.push(sentence);
       continue;
     }
-    // 긴 문장은 쉼표·공백 경계에서 100자 이하로 자른다.
+    // 긴 문장은 쉼표·공백 경계에서 max 이하로 자른다.
     let rest = sentence;
-    while (rest.length > SPEECH_CHUNK_MAX) {
-      const window = rest.slice(0, SPEECH_CHUNK_MAX + 1);
+    while (rest.length > max) {
+      const window = rest.slice(0, max + 1);
       let cut = Math.max(window.lastIndexOf(", "), window.lastIndexOf(" "));
-      if (cut < 30) cut = SPEECH_CHUNK_MAX;
+      if (cut < 30) cut = max;
       pieces.push(rest.slice(0, cut).trim());
       rest = rest.slice(cut).trim();
     }
@@ -1922,13 +1926,57 @@ function splitSpeechChunks(text: string): string[] {
   const chunks: string[] = [];
   for (const piece of pieces) {
     const last = chunks[chunks.length - 1];
-    if (last && last.length + 1 + piece.length <= SPEECH_CHUNK_MAX) {
+    if (last && last.length + 1 + piece.length <= max) {
       chunks[chunks.length - 1] = `${last} ${piece}`;
     } else {
       chunks.push(piece);
     }
   }
   return chunks.filter(Boolean);
+}
+
+// 멘트 청크 계획. 첫 청크는 첫 문장만(90자 이하)으로 작게
+// 잡아 첫 소리를 앞당기고, 첫 문장이 아주 짧으면(<35자)
+// 다음 문장까지 90자 안에서 합쳐 첫 청크 재생 시간이 다음
+// 청크 합성 시간을 덮게 한다. 첫 문장이 90자를 넘으면
+// 쉼표·공백 경계에서 자르고 나머지는 뒤 청크로 넘긴다.
+function splitMentChunks(speech: string): string[] {
+  const sentences = speech
+    .split(/(?<=[.!?…])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!sentences.length) return speech.trim() ? [speech.trim()] : [];
+  const first = sentences[0] ?? "";
+  if (first.length > FIRST_CHUNK_MAX) {
+    const window = first.slice(0, FIRST_CHUNK_MAX + 1);
+    let cut = Math.max(window.lastIndexOf(", "), window.lastIndexOf(" "));
+    if (cut < 30) cut = FIRST_CHUNK_MAX;
+    const head = first.slice(0, cut).trim();
+    const restText = [first.slice(cut).trim(), ...sentences.slice(1)]
+      .filter(Boolean)
+      .join(" ");
+    return [head, ...splitSpeechChunks(restText, REST_CHUNK_MAX)].filter(
+      Boolean,
+    );
+  }
+  let head = first;
+  let consumed = 1;
+  while (
+    head.length < 35 &&
+    consumed < sentences.length &&
+    head.length + 1 + (sentences[consumed]?.length ?? 0) <= FIRST_CHUNK_MAX
+  ) {
+    head = `${head} ${sentences[consumed]}`;
+    consumed += 1;
+  }
+  const restText = sentences.slice(consumed).join(" ");
+  return restText
+    ? [head, ...splitSpeechChunks(restText, REST_CHUNK_MAX)]
+    : [head];
+}
+
+function mentChunksFor(text: string): string[] {
+  return splitMentChunks(mentSpeechText(text).slice(0, 900));
 }
 
 // 이어 붙일 때 각 조각의 ID3 태그와 Xing/Info 헤더 프레임을
@@ -2068,46 +2116,400 @@ async function synthesizeChunk(
   }
 }
 
-// 선택한 목소리로 멘트 음성을 만들어 blob에 저장한다. 실패하면
-// audioUrl 없이 돌려주고, 클라이언트는 기계소리로 대신 읽지 않고
-// 한 번 더 만들어 본 뒤 그래도 안 되면 곡으로 넘어간다.
-async function synthesizeMent(
-  ctx: Ctx,
-  text: string,
-  voice: Voice,
-): Promise<{ audioBlobKey: string | null; audioUrl: string | null; error: string | null }> {
+// ---------- 멘트 합성 single-flight/캐시 + 계측 (v75) ----------
+// 같은 텍스트+목소리를 프리페치 배경 합성·클라이언트 청크
+// 호출·재시도가 동시에 요구하면 한 번만 합성해 나눠 쓴다.
+// 전체 멘트와 청크 모두 내용 주소 blob 키를 써서, 이미 만든
+// 음성은 다시 합성하지 않는다. 계측은 ment_audio_metrics에
+// 남긴다(본문은 저장하지 않는다).
+async function mentAudioHash(voice: Voice, speech: string): Promise<string> {
+  const data = new TextEncoder().encode(`${voice}\n${speech}`);
   try {
-    const speech = mentSpeechText(text).slice(0, 900);
-    const chunks = splitSpeechChunks(speech);
-    if (!chunks.length) throw new Error("읽을 멘트가 없어요");
-    // 조각은 병렬로 만들되 한꺼번에 너무 많이 띄우지 않는다.
-    const parts: Uint8Array[] = new Array(chunks.length);
-    let next = 0;
-    const workers = Array.from(
-      { length: Math.min(4, chunks.length) },
-      async () => {
-        while (next < chunks.length) {
-          const i = next;
-          next += 1;
-          const chunk = chunks[i];
-          if (!chunk) continue;
-          parts[i] = await synthesizeChunk(ctx, chunk, voice, 0);
+    const digest = await crypto.subtle.digest("SHA-256", data);
+    return [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .slice(0, 40);
+  } catch {
+    // SHA-256을 못 쓰는 런타임 폴백(cyrb53 두 개 + 길이).
+    const cyrb = (seed: number) => {
+      let h1 = 0xdeadbeef ^ seed;
+      let h2 = 0x41c6ce57 ^ seed;
+      for (let i = 0; i < speech.length; i++) {
+        const ch = speech.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+      }
+      h1 =
+        Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+        Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 =
+        Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+        Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return (h2 >>> 0).toString(16).padStart(8, "0") +
+        (h1 >>> 0).toString(16).padStart(8, "0");
+    };
+    return `${cyrb(1)}${cyrb(2)}-${speech.length}`;
+  }
+}
+
+async function mentFullBlobKey(voice: Voice, text: string): Promise<string> {
+  const speech = mentSpeechText(text).slice(0, 900);
+  return `ment/full/${voice}-${await mentAudioHash(voice, speech)}.mp3`;
+}
+
+async function mentChunkBlobKey(
+  voice: Voice,
+  chunkSpeech: string,
+): Promise<string> {
+  return `ment/chunk/${voice}-${await mentAudioHash(voice, chunkSpeech)}.mp3`;
+}
+
+type MentMetric = {
+  kind: string;
+  voice?: string | null;
+  textLen?: number;
+  chunkCount?: number;
+  firstSoundMs?: number | null;
+  firstChunkMs?: number | null;
+  maxGapMs?: number | null;
+  totalMs?: number | null;
+  failedChunks?: number;
+  cacheHit?: boolean;
+  outcome?: string;
+};
+
+async function recordMentMetric(ctx: Ctx, m: MentMetric): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    await db.insert(schema.mentAudioMetrics).values({
+      kind: m.kind,
+      voice: m.voice ?? null,
+      textLen: m.textLen ?? 0,
+      chunkCount: m.chunkCount ?? 0,
+      firstSoundMs: m.firstSoundMs ?? null,
+      firstChunkMs: m.firstChunkMs ?? null,
+      maxGapMs: m.maxGapMs ?? null,
+      totalMs: m.totalMs ?? null,
+      failedChunks: m.failedChunks ?? 0,
+      cacheHit: m.cacheHit ? 1 : 0,
+      outcome: m.outcome ?? "ok",
+      createdAt: Date.now(),
+    });
+    // 계측은 최근 500줄만 보관한다.
+    const [cutoff] = await db
+      .select({ id: schema.mentAudioMetrics.id })
+      .from(schema.mentAudioMetrics)
+      .orderBy(desc(schema.mentAudioMetrics.id))
+      .limit(1)
+      .offset(500)
+      .catch(() => []);
+    if (cutoff) {
+      await db
+        .delete(schema.mentAudioMetrics)
+        .where(lte(schema.mentAudioMetrics.id, cutoff.id))
+        .catch(() => undefined);
+    }
+  } catch {
+    // 계측 실패가 방송을 끊지 않는다.
+  }
+}
+
+// 청크 바이트 메모리 캐시 + 진행 중 합성 공유. blob 캐시만으로는
+// 전체 멘트 조립에 쓸 바이트를 다시 받아야 해서, 최근 청크는
+// 메모리에 들고 있는다(최대 32개).
+const mentChunkBytesCache = new Map<string, Uint8Array>();
+const mentChunkInFlight = new Map<string, Promise<Uint8Array>>();
+const mentFullInFlight = new Map<
+  string,
+  Promise<{
+    audioBlobKey: string | null;
+    audioUrl: string | null;
+    error: string | null;
+    chunkCount: number;
+    firstChunkMs: number | null;
+    totalMs: number;
+    cacheHit: boolean;
+  }>
+>();
+
+async function synthesizeMentChunkCached(
+  ctx: Ctx,
+  chunkSpeech: string,
+  voice: Voice,
+): Promise<{ bytes: Uint8Array; cacheHit: boolean; ms: number }> {
+  const startedAt = Date.now();
+  const key = await mentChunkBlobKey(voice, chunkSpeech);
+  const cached = mentChunkBytesCache.get(key);
+  if (cached) return { bytes: cached, cacheHit: true, ms: Date.now() - startedAt };
+  const running = mentChunkInFlight.get(key);
+  if (running) {
+    const bytes = await running;
+    return { bytes, cacheHit: true, ms: Date.now() - startedAt };
+  }
+  let task!: Promise<Uint8Array>;
+  task = (async (): Promise<Uint8Array> => {
+    // 서버 재시작 뒤에도 청크 blob이 있으면 받아서 쓴다.
+    const existing = await ctx.blobs.head(key).catch(() => null);
+    if (existing) {
+      try {
+        const url = await ctx.blobs.getUrl(key);
+        if (/^https?:\/\//.test(url)) {
+          const res = await fetch(url, {
+            signal: AbortSignal.timeout(5000),
+          });
+          if (res.ok) {
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            if (bytes.length >= 2048) return bytes;
+          }
         }
-      },
-    );
-    await Promise.all(workers);
-    const bytes = joinMp3Parts(parts);
-    if (bytes.length < 2048) throw new Error("음성 파일이 너무 작아요");
-    const key = `ment/${voice}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.mp3`;
-    await ctx.blobs.put(key, bytes, { contentType: "audio/mpeg" });
-    return { audioBlobKey: key, audioUrl: await ctx.blobs.getUrl(key), error: null };
+      } catch {
+        // 못 받으면 아래에서 새로 합성한다.
+      }
+    }
+    const bytes = await synthesizeChunk(ctx, chunkSpeech, voice, 0);
+    if (bytes.length < 1024) throw new Error("음성 파일이 너무 작아요");
+    await ctx.blobs
+      .put(key, bytes, { contentType: "audio/mpeg" })
+      .catch(() => undefined);
+    return bytes;
+  })()
+    .then((bytes) => {
+      mentChunkBytesCache.set(key, bytes);
+      while (mentChunkBytesCache.size > 32) {
+        const oldest = mentChunkBytesCache.keys().next().value;
+        if (oldest === undefined || oldest === key) break;
+        mentChunkBytesCache.delete(oldest);
+      }
+      return bytes;
+    })
+    .finally(() => {
+      if (mentChunkInFlight.get(key) === task) {
+        mentChunkInFlight.delete(key);
+      }
+    });
+  mentChunkInFlight.set(key, task);
+  const bytes = await task;
+  return { bytes, cacheHit: false, ms: Date.now() - startedAt };
+}
+
+// 청크 하나만 합성해 재생 URL을 돌려준다(클라이언트 첫 청크
+// 재생용). 같은 청크를 배경 전체 합성이 이미 만들고 있으면
+// 그 합성에 붙어 중복 합성을 하지 않는다.
+async function synthesizeMentChunkAudio(
+  ctx: Ctx,
+  chunkText: string,
+  voice: Voice,
+): Promise<{
+  audioBlobKey: string | null;
+  audioUrl: string | null;
+  error: string | null;
+  chunkCount: number;
+  firstChunkMs: number | null;
+  totalMs: number;
+  cacheHit: boolean;
+}> {
+  const startedAt = Date.now();
+  const speech = mentSpeechText(chunkText).slice(0, 900);
+  try {
+    if (!speech) throw new Error("읽을 멘트가 없어요");
+    const key = await mentChunkBlobKey(voice, speech);
+    // blob 캐시가 있고 진행 중 합성이 없으면 합성 없이 바로 준다.
+    if (!mentChunkInFlight.has(key)) {
+      const existing = await ctx.blobs.head(key).catch(() => null);
+      if (existing) {
+        const totalMs = Date.now() - startedAt;
+        void recordMentMetric(ctx, {
+          kind: "chunk",
+          voice,
+          textLen: speech.length,
+          chunkCount: 1,
+          firstChunkMs: totalMs,
+          totalMs,
+          cacheHit: true,
+          outcome: "ok",
+        });
+        return {
+          audioBlobKey: key,
+          audioUrl: await ctx.blobs.getUrl(key),
+          error: null,
+          chunkCount: 1,
+          firstChunkMs: totalMs,
+          totalMs,
+          cacheHit: true,
+        };
+      }
+    }
+    const got = await synthesizeMentChunkCached(ctx, speech, voice);
+    const totalMs = Date.now() - startedAt;
+    void recordMentMetric(ctx, {
+      kind: "chunk",
+      voice,
+      textLen: speech.length,
+      chunkCount: 1,
+      firstChunkMs: totalMs,
+      totalMs,
+      cacheHit: got.cacheHit,
+      outcome: "ok",
+    });
+    return {
+      audioBlobKey: key,
+      audioUrl: await ctx.blobs.getUrl(key),
+      error: null,
+      chunkCount: 1,
+      firstChunkMs: totalMs,
+      totalMs,
+      cacheHit: got.cacheHit,
+    };
   } catch (err) {
+    const totalMs = Date.now() - startedAt;
+    void recordMentMetric(ctx, {
+      kind: "chunk",
+      voice,
+      textLen: speech.length,
+      chunkCount: 1,
+      totalMs,
+      failedChunks: 1,
+      outcome: "failed",
+    });
     return {
       audioBlobKey: null,
       audioUrl: null,
       error: err instanceof Error ? err.message : String(err),
+      chunkCount: 1,
+      firstChunkMs: null,
+      totalMs,
+      cacheHit: false,
     };
   }
+}
+
+// 선택한 목소리로 멘트 전체 음성을 만들어 blob에 저장한다.
+// 청크는 전부 병렬로 시작하되(첫 청크 포함) 한꺼번에 너무
+// 많이 띄우지 않는다. 실패하면 audioUrl 없이 돌려주고,
+// 클라이언트는 기계소리로 대신 읽지 않고 청크 재시도 뒤
+// 그래도 안 되면 곡으로 넘어간다.
+async function synthesizeMent(
+  ctx: Ctx,
+  text: string,
+  voice: Voice,
+): Promise<{
+  audioBlobKey: string | null;
+  audioUrl: string | null;
+  error: string | null;
+  chunkCount: number;
+  firstChunkMs: number | null;
+  totalMs: number;
+  cacheHit: boolean;
+}> {
+  const startedAt = Date.now();
+  const speech = mentSpeechText(text).slice(0, 900);
+  const chunks = splitMentChunks(speech);
+  const fullKey = await mentFullBlobKey(voice, text);
+  const running = mentFullInFlight.get(fullKey);
+  if (running) return running;
+  let task!: ReturnType<typeof synthesizeMent>;
+  task = (async () => {
+    try {
+      if (!chunks.length) throw new Error("읽을 멘트가 없어요");
+      const existing = await ctx.blobs.head(fullKey).catch(() => null);
+      if (existing) {
+        const totalMs = Date.now() - startedAt;
+        void recordMentMetric(ctx, {
+          kind: "synthesis",
+          voice,
+          textLen: speech.length,
+          chunkCount: chunks.length,
+          firstChunkMs: totalMs,
+          totalMs,
+          cacheHit: true,
+          outcome: "ok",
+        });
+        return {
+          audioBlobKey: fullKey,
+          audioUrl: await ctx.blobs.getUrl(fullKey),
+          error: null,
+          chunkCount: chunks.length,
+          firstChunkMs: totalMs,
+          totalMs,
+          cacheHit: true,
+        };
+      }
+      const parts: Uint8Array[] = new Array(chunks.length);
+      let firstChunkMs: number | null = null;
+      let failedChunks = 0;
+      let next = 0;
+      const workers = Array.from(
+        { length: Math.min(4, chunks.length) },
+        async () => {
+          while (next < chunks.length) {
+            const i = next;
+            next += 1;
+            const chunk = chunks[i];
+            if (!chunk) continue;
+            try {
+              const got = await synthesizeMentChunkCached(ctx, chunk, voice);
+              parts[i] = got.bytes;
+              if (i === 0) firstChunkMs = Date.now() - startedAt;
+            } catch (err) {
+              failedChunks += 1;
+              throw err;
+            }
+          }
+        },
+      );
+      await Promise.all(workers);
+      const bytes = joinMp3Parts(parts);
+      if (bytes.length < 2048) throw new Error("음성 파일이 너무 작아요");
+      await ctx.blobs.put(fullKey, bytes, { contentType: "audio/mpeg" });
+      const totalMs = Date.now() - startedAt;
+      void recordMentMetric(ctx, {
+        kind: "synthesis",
+        voice,
+        textLen: speech.length,
+        chunkCount: chunks.length,
+        firstChunkMs,
+        totalMs,
+        failedChunks,
+        outcome: "ok",
+      });
+      return {
+        audioBlobKey: fullKey,
+        audioUrl: await ctx.blobs.getUrl(fullKey),
+        error: null,
+        chunkCount: chunks.length,
+        firstChunkMs,
+        totalMs,
+        cacheHit: false,
+      };
+    } catch (err) {
+      const totalMs = Date.now() - startedAt;
+      void recordMentMetric(ctx, {
+        kind: "synthesis",
+        voice,
+        textLen: speech.length,
+        chunkCount: chunks.length,
+        totalMs,
+        failedChunks: 1,
+        outcome: "failed",
+      });
+      return {
+        audioBlobKey: null,
+        audioUrl: null,
+        error: err instanceof Error ? err.message : String(err),
+        chunkCount: chunks.length,
+        firstChunkMs: null,
+        totalMs,
+        cacheHit: false,
+      };
+    }
+  })().finally(() => {
+    if (mentFullInFlight.get(fullKey) === task) {
+      mentFullInFlight.delete(fullKey);
+    }
+  });
+  mentFullInFlight.set(fullKey, task);
+  return task;
 }
 
 // ---------- 최근 재생한 곡 목록(최소 최근 50곡 반복 금지) ----------
@@ -3035,6 +3437,13 @@ const segmentSchema = z.object({
   topicSummary: z.string().nullable().default(null),
   // 채팅 답장처럼 곡이 없는 구간은 멘트 뒤 이전 곡으로 돌아간다.
   playSong: z.boolean().default(true),
+  // v75 청크 계획. 구간은 전체 멘트 합성을 기다리지 않고 먼저
+  // 반환되고, 클라이언트는 첫 청크부터 합성·재생하며 나머지를
+  // 병렬로 이어 붙인다. 옛 준비분 JSON에는 없어 기본값 []다.
+  mentChunks: z.array(z.string()).default([]),
+  // 프리페치 중 클라이언트가 미리 합성해 둔 청크 재생 URL.
+  // 서버가 채우지 않고 클라이언트 메모리에서만 채워진다.
+  mentChunkAudioUrls: z.array(z.string().nullable()).default([]),
 });
 
 // 전곡 음원 다운로드(냥튜브 방식). videoId 단위로 blob에 캐시해
@@ -3820,15 +4229,33 @@ ${rc.chatAfterLastMent
       // 재작성 실패 시 원래 멘트를 쓴다. 방송을 끊지 않는다.
     }
   }
+  // 멘트 합성은 배경에서 시작만 하고 구간 반환을 붙잡지 않는다
+  // (v75). 전체 합성이 끝나야 첫 소리가 나오는 게 병목이라,
+  // 구간은 청크 계획과 함께 먼저 반환되고 클라이언트가 첫
+  // 청크부터 재생한다. 배경 합성과 클라이언트 청크 호출은
+  // 같은 single-flight에 붙어 중복 합성하지 않고, 완성된
+  // 전체 음성은 내용 주소 캐시에 남아 기록·재사용에 붙는다.
+  // 캐시 히트면 250ms 안에 끝나므로 그때만 전체 음성을 실어
+  // 청크 간격 없이 바로 틀게 한다.
+  const mentChunks = args.voice ? mentChunksFor(ment) : [];
+  const mentAudioPromise = args.voice
+    ? synthesizeMent(ctx, ment, args.voice)
+    : null;
+  if (mentAudioPromise) void mentAudioPromise.catch(() => undefined);
   // 전곡 다운로드는 위에서 이미 시작됐다. 구간 반환을 오래 붙잡지
   // 않으려고 대기 상한만 둔다. 제한 안에 못 끝나면 클라이언트가
   // 구간을 받는 즉시 같은 다운로드를 이어서 기다린다(공유).
   const waitMs = args.downloadWaitMs ?? 0;
   const [preview, audio, downloaded] = await Promise.all([
     previewPromise,
-    args.voice
-      ? synthesizeMent(ctx, ment, args.voice)
-      : Promise.resolve({ audioBlobKey: null, audioUrl: null, error: null }),
+    mentAudioPromise
+      ? Promise.race([
+          mentAudioPromise,
+          new Promise<null>((resolve) =>
+            setTimeout(() => resolve(null), 250),
+          ),
+        ])
+      : Promise.resolve(null),
     waitMs > 0
       ? Promise.race([
           downloadPromise,
@@ -3852,10 +4279,10 @@ ${rc.chatAfterLastMent
     altVideoIds: videos
       .filter((v) => v.videoId !== first?.videoId)
       .map((v) => v.videoId),
-    audioBlobKey: audio.audioBlobKey,
-    audioUrl: audio.audioUrl,
+    audioBlobKey: audio?.audioBlobKey ?? null,
+    audioUrl: audio?.audioUrl ?? null,
     voice: args.voice ?? null,
-    voiceError: audio.error,
+    voiceError: audio?.error ?? null,
     previewUrl: preview?.previewUrl ?? null,
     artworkUrl: preview?.artworkUrl ?? null,
     songAudioBlobKey: downloaded?.blobKey ?? null,
@@ -3867,12 +4294,39 @@ ${rc.chatAfterLastMent
     topicKey: material?.topicKey ?? null,
     topicSummary: topicSummary || null,
     playSong: true,
+    mentChunks,
+    mentChunkAudioUrls: mentChunks.map(() => null),
   };
+  // 배경 합성이 끝나면 서버가 들고 있는 구간 객체에도 전체
+  // 음성을 채워, 준비분 캐시 재확인 때 바로 실어 보낸다.
+  if (mentAudioPromise) {
+    void mentAudioPromise.then((done) => {
+      if (done.audioBlobKey) {
+        segment.audioBlobKey = done.audioBlobKey;
+        segment.audioUrl = done.audioUrl;
+      }
+      if (done.error) segment.voiceError = done.error;
+    });
+  }
   return { segment, downloadPromise };
 }
 
 function newSegmentKey(): string {
   return `seg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+// 배경 합성이 이미 완성해 둔 전체 멘트 음성이 내용 주소 캐시에
+// 있으면 그 키를 돌려준다. 구간 반환 뒤에 합성이 끝난 경우
+// 기록·준비분 재사용에 전체 음성을 붙이는 데 쓴다.
+async function cachedMentFullKey(
+  ctx: Ctx,
+  ment: string,
+  voice: string | null,
+): Promise<string | null> {
+  if (!voice || !voiceEnum.safeParse(voice).success) return null;
+  const key = await mentFullBlobKey(voice as Voice, ment);
+  const existing = await ctx.blobs.head(key).catch(() => null);
+  return existing ? key : null;
 }
 
 async function insertDj(
@@ -3889,6 +4343,12 @@ async function insertDj(
       .where(eq(schema.messages.segmentKey, segmentKey));
     if (existing) return toMessage(ctx, existing);
   }
+  // 구간 반환 뒤 배경 합성이 완성됐으면 전체 음성을 기록에
+  // 붙인다. 아직이면 청크 재생이 끝나고 전체 캐시가 채워진 뒤
+  // 다시 듣기 때 synthesizeMentAudio가 붙인다.
+  const audioBlobKey =
+    seg.audioBlobKey ??
+    (await cachedMentFullKey(ctx, seg.ment, seg.voice).catch(() => null));
   try {
     const [row] = await db
       .insert(schema.messages)
@@ -3899,7 +4359,7 @@ async function insertDj(
         songArtist: seg.songArtist || null,
         videoId: seg.videoId,
         videoTitle: seg.videoTitle,
-        audioBlobKey: seg.audioBlobKey,
+        audioBlobKey,
         voice: seg.voice,
         previewUrl: seg.previewUrl,
         artworkUrl: seg.artworkUrl,
@@ -4012,6 +4472,23 @@ async function refreshSegmentUrls(
   }
   if (out.audioBlobKey) {
     out.audioUrl = await ctx.blobs.getUrl(out.audioBlobKey).catch(() => out.audioUrl);
+  } else {
+    // 준비분 보관 뒤 배경 합성이 완성됐으면 전체 음성을 실어
+    // 청크 간격 없이 바로 틀게 한다.
+    const fullKey = await cachedMentFullKey(ctx, out.ment, out.voice).catch(
+      () => null,
+    );
+    if (fullKey) {
+      out.audioBlobKey = fullKey;
+      out.audioUrl = await ctx.blobs.getUrl(fullKey).catch(() => out.audioUrl);
+    } else if (out.voice && voiceEnum.safeParse(out.voice).success) {
+      // 아직 합성 전이면 배경 합성을 다시 걸어 둔다(single-flight라
+      // 이미 도는 합성과 겹치지 않는다). 청크 계획도 채운다.
+      if (!out.mentChunks.length) out.mentChunks = mentChunksFor(out.ment);
+      void synthesizeMent(ctx, out.ment, out.voice as Voice).catch(
+        () => undefined,
+      );
+    }
   }
   // 영상 ID 기준 음원을 먼저 맞춘다. 구간에 다른 곡 음원이
   // 실려 있으면 그 곡이 재생되기 때문이다.
@@ -4746,6 +5223,13 @@ export const Actions = {
           playedAt: z.string(),
         }),
       ),
+      // 멘트 오디오 계측 요약(최근 재생 50건). 설정에 표시한다.
+      mentAudioStats: z.object({
+        count: z.number(),
+        avgFirstSoundMs: z.number().nullable(),
+        avgMaxGapMs: z.number().nullable(),
+        failureRate: z.number().nullable(),
+      }),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -4798,6 +5282,32 @@ export const Actions = {
           videoId: s.videoId,
           playedAt: s.playedAt.toISOString(),
         })),
+        mentAudioStats: await (async () => {
+          const metrics = await db
+            .select()
+            .from(schema.mentAudioMetrics)
+            .where(eq(schema.mentAudioMetrics.kind, "playback"))
+            .orderBy(desc(schema.mentAudioMetrics.id))
+            .limit(50)
+            .catch(() => []);
+          const avg = (values: (number | null)[]) => {
+            const nums = values.filter(
+              (v): v is number => typeof v === "number",
+            );
+            return nums.length
+              ? Math.round(nums.reduce((a, b) => a + b, 0) / nums.length)
+              : null;
+          };
+          return {
+            count: metrics.length,
+            avgFirstSoundMs: avg(metrics.map((m) => m.firstSoundMs)),
+            avgMaxGapMs: avg(metrics.map((m) => m.maxGapMs)),
+            failureRate: metrics.length
+              ? metrics.filter((m) => m.outcome !== "ok").length /
+                metrics.length
+              : null,
+          };
+        })(),
       };
     },
   }),
@@ -4940,46 +5450,91 @@ export const Actions = {
       if (existing) {
         return { audioUrl: await ctx.blobs.getUrl(key), error: null };
       }
-      try {
-        const result = await ctx.executePrivileged(
-          voiceContracts.synthesizeVoice,
-          {
-            text: "안녕하세요, 새벽 DJ 뮤즈예요. 이 목소리로 멘트를 들려드릴게요. 오늘도 천천히, 좋은 곡과 함께해요.",
-            voice: args.voice,
-          },
-        );
-        if (!result.ok || !result.audioBase64) {
-          return { audioUrl: null, error: result.error ?? "음성 생성 실패" };
-        }
-        const bytes = Uint8Array.from(atob(result.audioBase64), (c) =>
-          c.charCodeAt(0),
-        );
-        await ctx.blobs.put(key, bytes, { contentType: "audio/mpeg" });
-        return { audioUrl: await ctx.blobs.getUrl(key), error: null };
-      } catch (err) {
-        return {
-          audioUrl: null,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
+      // 미리듣기도 멘트 합성과 같은 single-flight/캐시를 탄다.
+      // 같은 목소리를 연달아 눌러도 중복 합성하지 않는다.
+      const made = await synthesizeMent(
+        ctx,
+        "안녕하세요, 새벽 DJ 뮤즈예요. 이 목소리로 멘트를 들려드릴게요. 오늘도 천천히, 좋은 곡과 함께해요.",
+        args.voice,
+      );
+      return {
+        audioUrl: made.audioUrl,
+        error: made.audioUrl ? null : (made.error ?? "음성 생성 실패"),
+      };
+    },
+  }),
+
+  planMentAudio: defineAction({
+    description:
+      "멘트 텍스트를 첫 청크(첫 문장 90자 이하)와 나머지 청크로 나눈 합성 계획을 돌려준다. 합성은 하지 않는다.",
+    request: z.object({ text: z.string().trim().min(1).max(1200) }),
+    response: z.object({ chunks: z.array(z.string()) }),
+    async handler(_ctx, args) {
+      return { chunks: mentChunksFor(args.text) };
+    },
+  }),
+
+  recordMentAudioMetric: defineAction({
+    description:
+      "멘트 재생 계측(첫 소리까지 시간·청크 간격·실패)을 기록한다. 멘트 본문은 받지 않는다.",
+    request: z.object({
+      voice: voiceEnum.optional(),
+      textLen: z.number().int().min(0).max(2000),
+      chunkCount: z.number().int().min(0).max(20),
+      firstSoundMs: z.number().int().min(0).max(300000).nullable(),
+      maxGapMs: z.number().int().min(0).max(300000).nullable(),
+      totalMs: z.number().int().min(0).max(600000).nullable(),
+      failedChunks: z.number().int().min(0).max(20),
+      outcome: z.enum(["ok", "failed", "blocked", "interrupted"]),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await recordMentMetric(ctx, {
+        kind: "playback",
+        voice: args.voice ?? null,
+        textLen: args.textLen,
+        chunkCount: args.chunkCount,
+        firstSoundMs: args.firstSoundMs,
+        maxGapMs: args.maxGapMs,
+        totalMs: args.totalMs,
+        failedChunks: args.failedChunks,
+        outcome: args.outcome,
+      });
+      return { ok: true };
     },
   }),
 
   synthesizeMentAudio: defineAction({
     description:
-      "멘트 음성이 없을 때 그 자리에서 다시 만든다. messageId를 주면 만든 음성을 그 기록에 붙여 다음에도 바로 들을 수 있게 한다.",
+      "멘트 음성을 만든다. mode=chunk면 청크 하나만 합성해 첫 소리를 앞당기고, mode=full이면 전체를 조립한다. 같은 텍스트+목소리는 single-flight/캐시로 중복 합성하지 않는다. messageId를 주면 만든 전체 음성을 그 기록에 붙인다.",
     request: z.object({
       text: z.string().trim().min(1).max(1200),
       voice: voiceEnum,
       messageId: z.number().int().positive().optional(),
+      mode: z.enum(["full", "chunk"]).default("full"),
     }),
     response: z.object({
       audioUrl: z.string().nullable(),
       error: z.string().nullable(),
+      chunkCount: z.number(),
+      firstChunkMs: z.number().nullable(),
+      totalMs: z.number(),
+      cacheHit: z.boolean(),
     }),
     privileged: [voiceContracts.synthesizeVoice],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      if (args.mode === "chunk") {
+        const made = await synthesizeMentChunkAudio(ctx, args.text, args.voice);
+        return {
+          audioUrl: made.audioUrl,
+          error: made.error,
+          chunkCount: made.chunkCount,
+          firstChunkMs: made.firstChunkMs,
+          totalMs: made.totalMs,
+          cacheHit: made.cacheHit,
+        };
+      }
       if (args.messageId) {
         const [row] = await db
           .select()
@@ -4989,12 +5544,23 @@ export const Actions = {
           return {
             audioUrl: await ctx.blobs.getUrl(row.audioBlobKey),
             error: null,
+            chunkCount: mentChunksFor(args.text).length,
+            firstChunkMs: 0,
+            totalMs: 0,
+            cacheHit: true,
           };
         }
       }
       const made = await synthesizeMent(ctx, args.text, args.voice);
       if (!made.audioUrl || !made.audioBlobKey) {
-        return { audioUrl: null, error: made.error ?? "음성 생성 실패" };
+        return {
+          audioUrl: null,
+          error: made.error ?? "음성 생성 실패",
+          chunkCount: made.chunkCount,
+          firstChunkMs: made.firstChunkMs,
+          totalMs: made.totalMs,
+          cacheHit: made.cacheHit,
+        };
       }
       if (args.messageId) {
         await db
@@ -5004,7 +5570,14 @@ export const Actions = {
           .catch(() => undefined);
         ctx.invalidateQueries();
       }
-      return { audioUrl: made.audioUrl, error: null };
+      return {
+        audioUrl: made.audioUrl,
+        error: null,
+        chunkCount: made.chunkCount,
+        firstChunkMs: made.firstChunkMs,
+        totalMs: made.totalMs,
+        cacheHit: made.cacheHit,
+      };
     },
   }),
 

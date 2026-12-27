@@ -192,3 +192,23 @@ export const mentTopics = sqliteTable("ment_topics", {
   deviceId: text("device_id"),
   createdAt: integer("created_at").notNull(),
 });
+
+// 멘트 오디오 계측(v75). 첫 소리까지 시간·청크 간격·실패를
+// 한 줄씩 남겨 설정에서 최근 평균·실패율을 본다. kind:
+// playback(클라이언트 재생) | synthesis(서버 전체 합성) |
+// chunk(서버 청크 합성). 멘트 본문은 저장하지 않는다.
+export const mentAudioMetrics = sqliteTable("ment_audio_metrics", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind").notNull(),
+  voice: text("voice"),
+  textLen: integer("text_len").notNull().default(0),
+  chunkCount: integer("chunk_count").notNull().default(0),
+  firstSoundMs: integer("first_sound_ms"),
+  firstChunkMs: integer("first_chunk_ms"),
+  maxGapMs: integer("max_gap_ms"),
+  totalMs: integer("total_ms"),
+  failedChunks: integer("failed_chunks").notNull().default(0),
+  cacheHit: integer("cache_hit").notNull().default(0),
+  outcome: text("outcome").notNull().default("ok"),
+  createdAt: integer("created_at").notNull(),
+});

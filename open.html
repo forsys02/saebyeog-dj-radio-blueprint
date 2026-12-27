@@ -49,8 +49,7 @@
     } else if (stage === "fb2") {
       location.replace(target);
     } else {
-      location.replace(intentTo("com.android.chrome",
-        "com.android.chrome/com.google.android.apps.chrome.IntentDispatcher", "fb1"));
+      location.replace(intentTo("com.android.chrome", "", "fb1"));
     }
     return;
   }

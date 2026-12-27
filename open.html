@@ -9,7 +9,19 @@
   var target = new URLSearchParams(location.search).get("url") || "";
   // 라디오 주소(muse.ai 공간)만 허용한다. 그 외는 설계도 메인으로.
   if (!/^https:\/\/muse\.ai\/library\/artifacts\/[a-z0-9-]+$/.test(target)) {
-    target = "https://forsys02.github.io/saebyeog-dj-radio-blueprint/";
+    location.replace("https://forsys02.github.io/saebyeog-dj-radio-blueprint/");
+    return;
+  }
+  if (/Android/i.test(navigator.userAgent)) {
+    // 커스텀탭(내장 브라우저)에 머물지 않고 폰 기본 브라우저 앱으로 나가기 위해
+    // https 주소 대신 Android VIEW 인텐트로 연다. 처리할 앱이 없으면 fallback https로.
+    var rest = target.replace(/^https:\/\//, "");
+    var intent = "intent://" + rest +
+      "#Intent;scheme=https;action=android.intent.action.VIEW;" +
+      "category=android.intent.category.BROWSABLE;" +
+      "S.browser_fallback_url=" + encodeURIComponent(target) + ";end";
+    location.replace(intent);
+    return;
   }
   location.replace(target);
 })();

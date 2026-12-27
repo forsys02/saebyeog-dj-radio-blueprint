@@ -49,8 +49,7 @@
     } else if (stage === "fb2") {
       location.replace(target);
     } else {
-      location.replace(intentTo("com.android.chrome",
-        "com.android.chrome/com.google.android.apps.chrome.Main", "fb1"));
+      location.replace(intentTo("com.android.chrome", "", "fb1"));
     }
     return;
   }
@@ -62,7 +61,7 @@
   else if (/OPR\//.test(ua)) pkg = "com.opera.browser";
   else if (/Chrome\//.test(ua)) {
     pkg = "com.android.chrome";
-    comp = "com.android.chrome/com.google.android.apps.chrome.Main";
+    comp = "";
   }
   if (!pkg) {
     location.replace(target);

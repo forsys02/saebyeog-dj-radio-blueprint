@@ -4,12 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>새벽 DJ 라디오 열기</title>
-<style>
-  body { font-family: sans-serif; text-align: center; padding: 40px 20px; }
-  #go { display: none; margin: 30px auto; padding: 22px 30px; font-size: 22px;
-        font-weight: bold; color: #fff; background: #7c6cf0; border-radius: 16px;
-        text-decoration: none; max-width: 420px; }
-</style>
 <script>
 (function () {
   var params = new URLSearchParams(location.search);
@@ -20,40 +14,43 @@
     return;
   }
   // muse.ai 주소로 VIEW 인텐트를 쏘면 뮤즈앱이 앱링크로 가로채 앱으로 되돌아오고,
-  // 이 경유 페이지를 인텐트로 열어도 커스텀탭 제공 브라우저가 내부 이동으로
-  // 처리해 커스텀탭 안에 머문다(퀀텀6 실측: 패키지·컴포넌트·삼성 전용 액션 모두).
-  // 그래서 1단계에서는 UA로 알아낸 브라우저 패키지를 명시한 인텐트 링크를
-  // 버튼을 사용자가 눌러(제스처) 그 브라우저
-  // 전체 앱으로 나간다. stage=2로 다시 열린 이 페이지가 2단계에서
-  // muse.ai로 이동한다. 브라우저 안에서의 이동은 앱링크로 가로채이지 않는다.
+  // 이 경유 페이지를 VIEW/삼성 전용 액션 인텐트로 열어도 커스텀탭 제공
+  // 브라우저가 내부 이동으로 처리해 커스텀탭 안에 머문다(퀀텀6 실측).
+  // 삼성 브라우저는 WEB_SEARCH 액션을 전체 앱(SBrowserMainActivity)으로 받으므로
+  // 1단계에서는 stage=2 주소를 query로 넣어 전체 앱으로 나가고, stage=2로
+  // 다시 열린 이 페이지가 2단계에서 muse.ai로 이동한다. 브라우저 안에서의
+  // 이동은 앱링크로 가로채이지 않는다.
+  // 삼성 외 브라우저는 패키지 명시 VIEW 인텐트로 같은 2단계를 탄다.
   if (/Android/i.test(navigator.userAgent) && params.get("stage") !== "2") {
     var ua = navigator.userAgent;
-    var pkg = "", comp = "", action = "android.intent.action.VIEW";
-    if (/SamsungBrowser\//.test(ua)) {
-      pkg = "com.sec.android.app.sbrowser";
-      action = "android.intent.action.SBROWSER_VIEW_FOR_EXTERNAL_APP";
-    } else if (/Whale\//.test(ua)) pkg = "com.naver.whale";
-    else if (/EdgA\//.test(ua)) pkg = "com.microsoft.emmx";
-    else if (/Firefox\//.test(ua)) pkg = "org.mozilla.firefox";
-    else if (/OPR\//.test(ua)) pkg = "com.opera.browser";
-    else if (/Chrome\//.test(ua)) {
-      pkg = "com.android.chrome";
-      comp = "com.android.chrome/com.google.android.apps.chrome.Main";
-    }
-    var self = "forsys02.github.io/saebyeog-dj-radio-blueprint/open.html" +
+    var stage2 = "https://forsys02.github.io/saebyeog-dj-radio-blueprint/open.html" +
       "?url=" + encodeURIComponent(target) + "&stage=2";
-    var intent = "intent://" + self +
-      "#Intent;scheme=https;action=" + action + ";" +
-      "category=android.intent.category.BROWSABLE;" +
-      (pkg ? "package=" + pkg + ";" : "") +
-      (comp ? "component=" + comp + ";" : "") +
-      "launchFlags=268435456;" +
-      "S.browser_fallback_url=" + encodeURIComponent(target) + ";end";
-    document.addEventListener("DOMContentLoaded", function () {
-      var a = document.getElementById("go");
-      a.href = intent;
-      a.style.display = "block";
-    });
+    var intent;
+    if (/SamsungBrowser\//.test(ua)) {
+      intent = "intent://#Intent;action=android.intent.action.WEB_SEARCH;" +
+        "package=com.sec.android.app.sbrowser;" +
+        "launchFlags=268435456;" +
+        "S.query=" + encodeURIComponent(stage2) + ";" +
+        "S.browser_fallback_url=" + encodeURIComponent(stage2) + ";end";
+    } else {
+      var pkg = "", comp = "";
+      if (/Whale\//.test(ua)) pkg = "com.naver.whale";
+      else if (/EdgA\//.test(ua)) pkg = "com.microsoft.emmx";
+      else if (/Firefox\//.test(ua)) pkg = "org.mozilla.firefox";
+      else if (/OPR\//.test(ua)) pkg = "com.opera.browser";
+      else if (/Chrome\//.test(ua)) {
+        pkg = "com.android.chrome";
+        comp = "com.android.chrome/com.google.android.apps.chrome.Main";
+      }
+      intent = "intent://" + stage2.replace(/^https:\/\//, "") +
+        "#Intent;scheme=https;action=android.intent.action.VIEW;" +
+        "category=android.intent.category.BROWSABLE;" +
+        (pkg ? "package=" + pkg + ";" : "") +
+        (comp ? "component=" + comp + ";" : "") +
+        "launchFlags=268435456;" +
+        "S.browser_fallback_url=" + encodeURIComponent(target) + ";end";
+    }
+    location.replace(intent);
     return;
   }
   location.replace(target);
@@ -62,6 +59,5 @@
 </head>
 <body>
 <p>라디오를 브라우저에서 여는 중이에요…</p>
-<a id="go" href="#">🌐 브라우저 앱으로 열기</a>
 </body>
 </html>

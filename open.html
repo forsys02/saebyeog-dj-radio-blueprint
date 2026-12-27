@@ -16,25 +16,32 @@
   // muse.ai 주소로 VIEW 인텐트를 쏘면 뮤즈앱이 앱링크로 가로채 앱으로 되돌아오고,
   // 패키지 없는 인텐트로 이 경유 페이지를 열면 커스텀탭 제공 브라우저가
   // 내부 이동으로 처리해 커스텀탭 안에 머문다(퀀텀6 실측).
-  // 그래서 1단계에서는 UA로 알아낸 브라우저 패키지를 명시해 이 경유 페이지
+  // 그래서 1단계에서는 UA로 알아낸 브라우저 패키지·컴포넌트를 명시해 이 경유 페이지
   // 자체를 그 브라우저 전체 앱으로 열고, stage=2로 다시 열린 이 페이지가
   // 2단계에서 muse.ai로 이동한다. 브라우저 안에서의 이동은 앱링크로
   // 가로채이지 않고 브라우저 탭 안에 머문다.
   if (/Android/i.test(navigator.userAgent) && params.get("stage") !== "2") {
     var ua = navigator.userAgent;
-    var pkg = "";
-    if (/SamsungBrowser\//.test(ua)) pkg = "com.sec.android.app.sbrowser";
-    else if (/Whale\//.test(ua)) pkg = "com.naver.whale";
+    var pkg = "", comp = "";
+    if (/SamsungBrowser\//.test(ua)) {
+      pkg = "com.sec.android.app.sbrowser";
+      comp = "com.sec.android.app.sbrowser/.SBrowserMainActivity";
+    } else if (/Whale\//.test(ua)) pkg = "com.naver.whale";
     else if (/EdgA\//.test(ua)) pkg = "com.microsoft.emmx";
     else if (/Firefox\//.test(ua)) pkg = "org.mozilla.firefox";
     else if (/OPR\//.test(ua)) pkg = "com.opera.browser";
-    else if (/Chrome\//.test(ua)) pkg = "com.android.chrome";
+    else if (/Chrome\//.test(ua)) {
+      pkg = "com.android.chrome";
+      comp = "com.android.chrome/com.google.android.apps.chrome.Main";
+    }
     var self = "forsys02.github.io/saebyeog-dj-radio-blueprint/open.html" +
       "?url=" + encodeURIComponent(target) + "&stage=2";
     var intent = "intent://" + self +
       "#Intent;scheme=https;action=android.intent.action.VIEW;" +
       "category=android.intent.category.BROWSABLE;" +
       (pkg ? "package=" + pkg + ";" : "") +
+      (comp ? "component=" + comp + ";" : "") +
+      "launchFlags=268435456;" +
       "S.browser_fallback_url=" + encodeURIComponent(target) + ";end";
     location.replace(intent);
     return;

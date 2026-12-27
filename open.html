@@ -49,7 +49,15 @@
     } else if (stage === "fb2") {
       location.replace(target);
     } else {
-      location.replace(intentTo("com.android.chrome", "", "fb1"));
+      // 삼성 전체 앱 메인 액티비티를 WEB_SEARCH로 직접 연다.
+      location.replace("intent://" + stage2.replace(/^https:\/\//, "") +
+        "#Intent;scheme=https;action=android.intent.action.WEB_SEARCH;" +
+        "package=com.sec.android.app.sbrowser;" +
+        "component=com.sec.android.app.sbrowser/.SBrowserMainActivity;" +
+        "launchFlags=268435456;" +
+        "S.query=" + encodeURIComponent(stage2) + ";" +
+        "S.browser_fallback_url=" +
+        encodeURIComponent(selfBase + "&stage=fb1") + ";end");
     }
     return;
   }

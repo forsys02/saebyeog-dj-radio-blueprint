@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>새벽 DJ 라디오 열기</title>
+<script>
+(function () {
+  var target = new URLSearchParams(location.search).get("url") || "";
+  // 라디오 주소(muse.ai 공간)만 허용한다. 그 외는 설계도 메인으로.
+  if (!/^https:\/\/muse\.ai\/library\/artifacts\/[a-z0-9-]+$/.test(target)) {
+    target = "https://forsys02.github.io/saebyeog-dj-radio-blueprint/";
+  }
+  location.replace(target);
+})();
+</script>
+</head>
+<body>
+<p>라디오를 브라우저에서 여는 중이에요…</p>
+</body>
+</html>

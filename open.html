@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>새벽 DJ 라디오 열기</title>
+<style>
+  body { font-family: sans-serif; text-align: center; padding: 40px 20px; }
+  #go { display: none; margin: 30px auto; padding: 22px 30px; font-size: 22px;
+        font-weight: bold; color: #fff; background: #7c6cf0; border-radius: 16px;
+        text-decoration: none; max-width: 420px; }
+</style>
 <script>
 (function () {
   var params = new URLSearchParams(location.search);
@@ -14,20 +20,17 @@
     return;
   }
   // muse.ai 주소로 VIEW 인텐트를 쏘면 뮤즈앱이 앱링크로 가로채 앱으로 되돌아오고,
-  // 패키지 없는 인텐트로 이 경유 페이지를 열면 커스텀탭 제공 브라우저가
-  // 내부 이동으로 처리해 커스텀탭 안에 머문다(퀀텀6 실측).
-  // 그래서 1단계에서는 UA로 알아낸 브라우저 패키지·컴포넌트를 명시해 이 경유 페이지
-  // 자체를 그 브라우저 전체 앱으로 열고, stage=2로 다시 열린 이 페이지가
-  // 2단계에서 muse.ai로 이동한다. 브라우저 안에서의 이동은 앱링크로
-  // 가로채이지 않고 브라우저 탭 안에 머문다.
+  // 이 경유 페이지를 인텐트로 열어도 커스텀탭 제공 브라우저가 내부 이동으로
+  // 처리해 커스텀탭 안에 머문다(퀀텀6 실측: 패키지·컴포넌트·삼성 전용 액션 모두).
+  // 그래서 1단계에서는 UA로 알아낸 브라우저 패키지를 명시한 인텐트 링크를
+  // 자동 클릭해 보고, 안 되면 같은 버튼을 사용자가 눌러(제스처) 그 브라우저
+  // 전체 앱으로 나간다. stage=2로 다시 열린 이 페이지가 2단계에서
+  // muse.ai로 이동한다. 브라우저 안에서의 이동은 앱링크로 가로채이지 않는다.
   if (/Android/i.test(navigator.userAgent) && params.get("stage") !== "2") {
     var ua = navigator.userAgent;
     var pkg = "", comp = "", action = "android.intent.action.VIEW";
     if (/SamsungBrowser\//.test(ua)) {
       pkg = "com.sec.android.app.sbrowser";
-      comp = "";
-      // 삼성 커스텀탭은 VIEW 인텐트를 내부 이동으로 삼키지만, 외부 앱용
-      // 전용 액션은 삼성 브라우저 전체 앱으로 연다.
       action = "android.intent.action.SBROWSER_VIEW_FOR_EXTERNAL_APP";
     } else if (/Whale\//.test(ua)) pkg = "com.naver.whale";
     else if (/EdgA\//.test(ua)) pkg = "com.microsoft.emmx";
@@ -46,7 +49,12 @@
       (comp ? "component=" + comp + ";" : "") +
       "launchFlags=268435456;" +
       "S.browser_fallback_url=" + encodeURIComponent(target) + ";end";
-    location.replace(intent);
+    document.addEventListener("DOMContentLoaded", function () {
+      var a = document.getElementById("go");
+      a.href = intent;
+      a.style.display = "block";
+      setTimeout(function () { a.click(); }, 100);
+    });
     return;
   }
   location.replace(target);
@@ -55,5 +63,6 @@
 </head>
 <body>
 <p>라디오를 브라우저에서 여는 중이에요…</p>
+<a id="go" href="#">🌐 브라우저 앱으로 열기</a>
 </body>
 </html>

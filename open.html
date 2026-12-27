@@ -6,17 +6,22 @@
 <title>새벽 DJ 라디오 열기</title>
 <script>
 (function () {
-  var target = new URLSearchParams(location.search).get("url") || "";
+  var params = new URLSearchParams(location.search);
+  var target = params.get("url") || "";
   // 라디오 주소(muse.ai 공간)만 허용한다. 그 외는 설계도 메인으로.
   if (!/^https:\/\/muse\.ai\/library\/artifacts\/[a-z0-9-]+$/.test(target)) {
     location.replace("https://forsys02.github.io/saebyeog-dj-radio-blueprint/");
     return;
   }
-  if (/Android/i.test(navigator.userAgent)) {
-    // 커스텀탭(내장 브라우저)에 머물지 않고 폰 기본 브라우저 앱으로 나가기 위해
-    // https 주소 대신 Android VIEW 인텐트로 연다. 처리할 앱이 없으면 fallback https로.
-    var rest = target.replace(/^https:\/\//, "");
-    var intent = "intent://" + rest +
+  // muse.ai 주소로 VIEW 인텐트를 쏘면 뮤즈앱이 앱링크로 가로채 앱으로 되돌아온다.
+  // 그래서 1단계에서는 이 경유 페이지(github.io) 자체를 VIEW 인텐트로 열어
+  // 폰 기본 브라우저 앱(전체 앱)으로 먼저 빠져나가고, stage=2로 다시 열린
+  // 이 페이지가 2단계에서 muse.ai로 이동한다. 브라우저 안에서의 이동은
+  // 앱링크로 가로채이지 않고 브라우저 탭 안에 머문다.
+  if (/Android/i.test(navigator.userAgent) && params.get("stage") !== "2") {
+    var self = "forsys02.github.io/saebyeog-dj-radio-blueprint/open.html" +
+      "?url=" + encodeURIComponent(target) + "&stage=2";
+    var intent = "intent://" + self +
       "#Intent;scheme=https;action=android.intent.action.VIEW;" +
       "category=android.intent.category.BROWSABLE;" +
       "S.browser_fallback_url=" + encodeURIComponent(target) + ";end";

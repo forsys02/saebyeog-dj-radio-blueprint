@@ -278,7 +278,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v77";
+const APP_VERSION = "v79";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -287,63 +287,13 @@ const RADIO_BLUEPRINT_URL =
 const RADIO_REPO_URL =
   "https://github.com/forsys02/saebyeog-dj-radio-blueprint";
 
-// 설정의 「라디오 브라우저로 열기 (블투제어)」 링크. 휴대폰 브라우저에서
-// 열면 블루투스 다음곡 키(nexttrack 핸들러)가 동작해서 붙인 버튼이다.
-// 뮤즈 앱 안에서는 muse.ai 주소가 앱 내부 이동으로 가로채져
-// target=_blank를 눌러도 아무 일도 일어나지 않는다(2026-12-23 신고).
-// v70은 UA에 "; wv)"가 있을 때만 JS로 intent 주소를 location에
-// 넣었는데 여전히 안 열렸다(같은 날 재신고). 원인은 두 가지로 본다:
-// ① 뮤즈 앱 WebView UA에 wv 표식이 없어 조건에서 걸러졌을 가능성,
-// ② 라디오는 앱 안 iframe이라 하위 프레임의 intent 이동은
-// WebView가 가로채지 않고 조용히 막힌다(shouldOverrideUrlLoading은
-// 최상위 프레임 이동에만 온다).
-// 그래서 v72는 안드로이드 앱 WebView로 보이는 경우 링크 자체를
-// 크롬 지정 intent 주소로 만들고 target=_top으로 최상위 이동시켰는데,
-// 실기기(S23 FE, 2026-12-25 신고 캡처)에서는 뮤즈 앱이 그 intent
-// 주소를 앱 안 빈 페이지로 열어버리고 끝났다. intent:// 스킴은
-// 크롬이 웹페이지 안에서 해석해 주는 문법이라, 앱이 그냥
-// ACTION_VIEW로 던지면 받는 앱이 하나도 없다(실기기 조회:
-// intent://는 "No activities found").
-// v74는 크롬이 직접 받는 googlechrome://navigate?url= 스킴으로
-// 바꾼다. 이 스킴은 크롬(과 웨일)이 인텐트 필터로 등록해 둬서
-// 앱이 외부 링크로 던지면 크롬이 라디오 주소를 열고, target도
-// _top(셸 화면을 빈 페이지로 교체)이 아니라 평소 외부 링크와
-// 같은 _blank로 둔다. 이미 실제 브라우저(크롬·삼성·웨일 등)면
-// 평소 target=_blank 링크 그대로라 듣던 방송이 끊기지 않는다.
-// 그래도 안 열리면(눌렀는데 화면이 그대로면) 주소 복사·기본
-// 브라우저 열기 버튼 쌍이 아래에 나타난다.
+// 설정의 「라디오 브라우저로 열기 (블투제어)」 링크 (v79 단순화).
+// 우회 기술(intent/googlechrome/open.html 경유/폴백 버튼 쌍)은
+// 2026-12-30 사용자 지시로 전부 제거했다. 단순 링크로 뮤즈 내장
+// 브라우저에서 열리면, 점점점 메뉴로 삼성브라우저 등 외부
+// 브라우저로 넘기는 것은 사용자가 한다.
 const RADIO_BROWSER_URL =
   "https://muse.ai/library/artifacts/saebyeog-dj-radio";
-const RADIO_BROWSER_FALLBACK = encodeURIComponent(RADIO_BROWSER_URL);
-// v77: 뮤즈앱 셸은 googlechrome 같은 비-http 스킴을 막고, muse.ai
-// https는 앱 내부 이동으로 가로챈다(퀀텀6 실측). 외부 https는
-// 브라우저 커스텀탭으로 열리므로 설계도 사이트 open.html 경유로 연다.
-const RADIO_OPEN_URL =
-  `https://forsys02.github.io/saebyeog-dj-radio-blueprint/open.html?url=${RADIO_BROWSER_FALLBACK}`;
-// 폴백 「기본 브라우저로 열기」는 크롬 스킴이 실패했을 때(크롬이
-// 없을 때) 일반 https 주소를 새 탭으로 여는 쪽으로 둔다. 예전
-// 패키지 없는 intent:// 주소는 받는 앱이 없어 같은 빈 화면이 된다.
-
-// 안드로이드인데 실제 브라우저가 아닌 경우 = 앱 안 WebView로 본다.
-// 실제 크롬은 UA에 Version/4.0·wv 표식이 없고, 삼성·웨일·엣지·
-// 파이어폭스는 자기 이름을 밝힌다. 그 외 안드로이드(뮤즈 앱 포함)는
-// intent로 빠져나간다.
-function isAndroidAppWebView(): boolean {
-  const ua = navigator.userAgent;
-  if (!/Android/i.test(ua)) return false;
-  // v76: 뮤즈앱 웹뷰 UA는 실제 크롬과 같은 모양이라 UA만으론 못 가른다.
-  // iframe 임베드면 앱 웹뷰로 본다.
-  if (window.parent !== window) return true;
-  if (/SamsungBrowser|Whale|EdgA|OPR\/|Firefox/i.test(ua)) return false;
-  if (
-    /Chrome\/\d+/i.test(ua) &&
-    !/Version\/4\.0/i.test(ua) &&
-    !/;\s*wv\)/i.test(ua)
-  ) {
-    return false;
-  }
-  return true;
-}
 
 // 오디오 포커스 획득(v72). 방송 시작·재생 재개 탭(사용자 제스처)
 // 안에서 동기적으로 불러, 첫 멘트 생성을 기다리는 동안에도 다른
@@ -481,14 +431,6 @@ export function App() {
     "idle" | "copied" | "failed"
   >("idle");
   const blueprintCopyTimerRef = useRef<number | null>(null);
-  // 브라우저 열기를 눌렀는데 화면이 그대로면(앱이 intent까지
-  // 막은 경우) 주소 복사·기본 브라우저 버튼 쌍을 보여준다.
-  // 평소에는 공간을 차지하지 않는다.
-  const [browserFallbackVisible, setBrowserFallbackVisible] = useState(false);
-  const [browserCopyState, setBrowserCopyState] = useState<
-    "idle" | "copied" | "failed"
-  >("idle");
-  const browserOpenTimerRef = useRef<number | null>(null);
   // 가사: 평소에는 보이지 않고, 곡 행 저장 버튼 왼쪽 가사 버튼을
   // 눌렀을 때만 멘트 피드 자리에 눈으로만 표시한다. DJ 멘트 음성으로
   // 읽지 않으며, 재생 동작은 건드리지 않는다. 새로고침하면
@@ -613,50 +555,6 @@ export function App() {
       setBlueprintCopyState("idle");
       blueprintCopyTimerRef.current = null;
     }, 2500);
-  };
-  // 브라우저 열기 클릭 뒤 화면이 앱 밖으로 나갔는지 본다.
-  // 크롬이 열리면 이 화면은 숨겨지므로 폴백을 띄우지 않고,
-  // 1.6초 뒤에도 그대로 보이면 막힌 것으로 보고 주소 복사·
-  // 기본 브라우저 버튼 쌍을 보여준다. PC는 새 탭이 뒤에 열려도
-  // 화면이 그대로라 감지 대상에서 뺀다.
-  const watchBrowserOpen = (event: ReactMouseEvent<HTMLAnchorElement>) => {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      return;
-    }
-    if (!/Android|iPhone|iPad/i.test(navigator.userAgent)) return;
-    if (browserOpenTimerRef.current !== null) {
-      window.clearTimeout(browserOpenTimerRef.current);
-    }
-    browserOpenTimerRef.current = window.setTimeout(() => {
-      browserOpenTimerRef.current = null;
-      if (document.visibilityState === "visible") {
-        setBrowserFallbackVisible(true);
-      }
-    }, 1600);
-  };
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState !== "hidden") return;
-      if (browserOpenTimerRef.current !== null) {
-        window.clearTimeout(browserOpenTimerRef.current);
-        browserOpenTimerRef.current = null;
-      }
-      setBrowserFallbackVisible(false);
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
-  const copyRadioBrowserUrl = async () => {
-    const copied = await copyText(RADIO_BROWSER_URL);
-    setBrowserCopyState(copied ? "copied" : "failed");
-    window.setTimeout(() => setBrowserCopyState("idle"), 2500);
   };
   const openLyrics = () => openOverlay("lyrics");
   const closeLyrics = () => closeOverlay("lyrics");
@@ -6076,7 +5974,7 @@ export function App() {
       <button
         type="button"
         onClick={() => void nextSong()}
-        disabled={!!busy}
+        disabled={!!busy || !broadcasting}
         className="flex-1 rounded-full bg-[var(--warm-soft)] px-2 py-2 text-[13px] font-bold whitespace-nowrap disabled:opacity-50"
       >
         {nextPreparing ? "⏭ 준비 중…" : "⏭ 다음곡 추천"}
@@ -6117,7 +6015,7 @@ export function App() {
             <span
               className={`h-1.5 w-1.5 rounded-full bg-current ${broadcasting ? "onair-dot" : ""}`}
             />
-            {broadcasting ? "ON AIR" : "대기 중"}
+            {broadcasting && (playing || speaking) ? "ON AIR" : broadcasting ? "방송 중" : "대기 중"}
           </span>
         </p>
         {/* 방송 주제는 제목 바로 옆에 둔다. 아래 별도 줄을 없애
@@ -6941,46 +6839,15 @@ export function App() {
               </button>
             </div>
             <a
-              href={
-                isAndroidAppWebView()
-                  ? RADIO_OPEN_URL
-                  : RADIO_BROWSER_URL
-              }
+              href={RADIO_BROWSER_URL}
               target="_blank"
               rel="noopener noreferrer"
               aria-label="라디오 브라우저로 열기 (블투제어)"
-              onClick={watchBrowserOpen}
               className="btn-depth mt-3 flex w-full items-center justify-center rounded-full bg-[var(--accent)] px-3 py-2.5 text-[13px] font-bold text-[var(--on-accent)]"
             >
               🌐 라디오 브라우저로 열기 (블투제어)
             </a>
-            {browserFallbackVisible && (
-              <div className="mt-2 flex gap-1.5">
-                <button
-                  type="button"
-                  aria-label="라디오 주소 복사"
-                  onClick={() => void copyRadioBrowserUrl()}
-                  className="flex-1 rounded-full bg-[var(--surface-alt)] px-3 py-2 text-[13px] font-bold"
-                >
-                  {browserCopyState === "copied"
-                    ? "✓ 주소 복사됨"
-                    : browserCopyState === "failed"
-                      ? "복사 막힘"
-                      : "📋 주소 복사"}
-                </button>
-                {/Android/i.test(navigator.userAgent) && (
-                  <a
-                    href={RADIO_OPEN_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label="기본 브라우저로 열기"
-                    onClick={watchBrowserOpen}
-                    className="btn-depth flex flex-1 items-center justify-center rounded-full bg-[var(--surface-alt)] px-3 py-2 text-[13px] font-bold"
-                  >
-                    🌐 기본 브라우저로 열기
-                  </a>
-                )}
-              </div>
+          </div>
             )}
           </div>
 

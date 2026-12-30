@@ -3742,35 +3742,52 @@ type PreparedSegment = {
   segment: z.infer<typeof segmentSchema>;
   downloadPromise: Promise<SongDownload>;
 };
-const preparedSegmentCache = new Map<
-  string,
-  // contextAt: 생성이 시작돼 맥락을 읽은 시각. 그 뒤에 채팅이
-  // 들어왔으면 준비분 멘트가 그 맥락을 모르므로 낡은 것으로 본다.
-  { prepared: PreparedSegment; at: number; contextAt: number }
->();
-const segmentGenerationInFlight = new Map<
-  string,
-  { promise: Promise<PreparedSegment>; contextAt: number }
->();
-const PREPARED_SEGMENT_TTL_MS = 15 * 60_000;
-
-function preparedSegmentKey(args: {
+// 준비 큐 칸(v80): 0=다음, 1=다다음. 앞 칸이 재생 확정되면
+// 뒤 칸 캐시·생성 중 항목·DB 행이 0번으로 승격된다.
+type PreparedKeyArgs = {
   deviceId: string;
+  queueSlot: number;
   genre?: string;
   voice?: string;
   mentLength?: string;
   topic?: string | null;
-  // PD가 접수한 신청곡이 있으면 그 곡 구간만 준비분으로 인정한다.
-  // 접수 전에 만든 준비분·생성 중 구간을 신청곡 구간으로 착각해
-  // 돌려주면 신청곡이 한 곡 뒤로 밀린다.
   pendingRequestId?: number | null;
-}): string {
+};
+const preparedSegmentCache = new Map<
+  string,
+  {
+    prepared: PreparedSegment;
+    at: number;
+    // contextAt: 생성이 시작돼 맥락을 읽은 시각. 그 뒤에 채팅이
+    // 들어왔으면 준비분 멘트가 그 맥락을 모르므로 낡은 것으로 본다.
+    contextAt: number;
+    // 승격 시 키를 다시 만들 재료.
+    keyArgs: PreparedKeyArgs;
+  }
+>();
+type SegmentGenerationEntry = {
+  promise: Promise<PreparedSegment>;
+  contextAt: number;
+  // 승격으로 칸이 바뀌면 key·keyArgs.queueSlot도 함께 바뀐다.
+  // 완성 핸들러는 이 현재 키 기준으로 캐시·DB에 보관한다.
+  key: string;
+  keyArgs: PreparedKeyArgs;
+};
+const segmentGenerationInFlight = new Map<string, SegmentGenerationEntry>();
+const PREPARED_SEGMENT_TTL_MS = 15 * 60_000;
+
+function preparedSegmentKey(args: PreparedKeyArgs): string {
   return [
     args.deviceId,
+    // 큐 칸이 다르면 같은 기준이어도 다른 구간이다(다음/다다음).
+    `slot:${args.queueSlot}`,
     args.genre ?? "mix",
     args.voice ?? "",
     args.mentLength ?? "normal",
     args.topic ?? "",
+    // PD가 접수한 신청곡이 있으면 그 곡 구간만 준비분으로 인정한다.
+    // 접수 전에 만든 준비분·생성 중 구간을 신청곡 구간으로 착각해
+    // 돌려주면 신청곡이 한 곡 뒤로 밀린다.
     args.pendingRequestId ? `req:${args.pendingRequestId}` : "",
   ].join("|");
 }
@@ -3797,12 +3814,14 @@ type PreparedCriteria = {
 async function savePreparedSegment(
   ctx: Ctx,
   deviceId: string,
+  queueSlot: number,
   segment: z.infer<typeof segmentSchema>,
   criteria: PreparedCriteria,
   contextAt: number,
 ): Promise<void> {
   const values = {
     deviceId,
+    queueSlot,
     segmentKey: segment.segmentKey,
     segmentJson: JSON.stringify(segment),
     genre: criteria.genre,
@@ -3828,7 +3847,10 @@ async function savePreparedSegment(
       .insert(schema.preparedSegments)
       .values(values)
       .onConflictDoUpdate({
-        target: schema.preparedSegments.deviceId,
+        target: [
+          schema.preparedSegments.deviceId,
+          schema.preparedSegments.queueSlot,
+        ],
         set: values,
       });
   } catch {
@@ -3840,17 +3862,24 @@ async function savePreparedSegment(
 async function deletePreparedSegmentRow(
   ctx: Ctx,
   deviceId: string,
+  queueSlot: number,
 ): Promise<void> {
   const db = ctx.db<typeof schema>();
   await db
     .delete(schema.preparedSegments)
-    .where(eq(schema.preparedSegments.deviceId, deviceId))
+    .where(
+      and(
+        eq(schema.preparedSegments.deviceId, deviceId),
+        eq(schema.preparedSegments.queueSlot, queueSlot),
+      ),
+    )
     .catch(() => undefined);
 }
 
 async function loadPreparedSegment(
   ctx: Ctx,
   deviceId: string,
+  queueSlot: number,
 ): Promise<{
   segment: z.infer<typeof segmentSchema>;
   genre: string;
@@ -3865,11 +3894,16 @@ async function loadPreparedSegment(
     const [row] = await db
       .select()
       .from(schema.preparedSegments)
-      .where(eq(schema.preparedSegments.deviceId, deviceId));
+      .where(
+        and(
+          eq(schema.preparedSegments.deviceId, deviceId),
+          eq(schema.preparedSegments.queueSlot, queueSlot),
+        ),
+      );
     if (!row) return null;
     const parsed = segmentSchema.safeParse(JSON.parse(row.segmentJson));
     if (!parsed.success || parsed.data.segmentKey !== row.segmentKey) {
-      await deletePreparedSegmentRow(ctx, deviceId);
+      await deletePreparedSegmentRow(ctx, deviceId, queueSlot);
       return null;
     }
     return {
@@ -3901,6 +3935,69 @@ async function forgetPreparedSegmentDurable(
     .catch(() => undefined);
 }
 
+// 앞 칸 구간이 재생 확정되면 뒤 칸(다다음) 준비분을 앞 칸으로
+// 승격한다(v80). 메모리 캐시·생성 중 항목·DB 행 모두 1번에서
+// 0번으로 옮겨, 다음 준비 요청(queueSlot 0)이 같은 구간을
+// 돌려주고 새 뒤 칸(queueSlot 1)은 새로 만든다. 재생 확정된
+// 구간이 앞 칸 준비분이 아니었는데 앞 칸 준비분이 따로 있으면
+// (직접 재생 등) 승격하지 않고 확정 구간만 지운다.
+async function promotePreparedQueue(
+  ctx: Ctx,
+  deviceId: string,
+  revealedSegmentKey: string | null | undefined,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.preparedSegments)
+    .where(eq(schema.preparedSegments.deviceId, deviceId))
+    .catch(() => []);
+  const cacheEntries = [...preparedSegmentCache.entries()].filter(
+    ([, entry]) => entry.keyArgs.deviceId === deviceId,
+  );
+  const frontRow = rows.find((row) => row.queueSlot === 0);
+  const frontCache = cacheEntries.find(
+    ([, entry]) => entry.keyArgs.queueSlot === 0,
+  );
+  const revealedWasFront =
+    (!!revealedSegmentKey &&
+      (frontRow?.segmentKey === revealedSegmentKey ||
+        frontCache?.[1].prepared.segment.segmentKey ===
+          revealedSegmentKey)) ||
+    (!frontRow && !frontCache);
+  await forgetPreparedSegmentDurable(ctx, revealedSegmentKey);
+  if (!revealedWasFront) return;
+  // 캐시 승격: 뒤 칸 항목의 키를 0번 칸으로 다시 만든다.
+  for (const [key, entry] of cacheEntries) {
+    if (entry.keyArgs.queueSlot !== 1) continue;
+    preparedSegmentCache.delete(key);
+    entry.keyArgs = { ...entry.keyArgs, queueSlot: 0 };
+    preparedSegmentCache.set(preparedSegmentKey(entry.keyArgs), entry);
+  }
+  // 생성 중 승격: 완성 핸들러가 현재 키·칸으로 보관하게 한다.
+  for (const [key, entry] of [...segmentGenerationInFlight.entries()]) {
+    if (entry.keyArgs.deviceId !== deviceId || entry.keyArgs.queueSlot !== 1) {
+      continue;
+    }
+    segmentGenerationInFlight.delete(key);
+    entry.keyArgs = { ...entry.keyArgs, queueSlot: 0 };
+    entry.key = preparedSegmentKey(entry.keyArgs);
+    segmentGenerationInFlight.set(entry.key, entry);
+  }
+  // DB 승격: 남은 0번 행(낡은 잔재)을 비우고 1번 행을 옮긴다.
+  await deletePreparedSegmentRow(ctx, deviceId, 0);
+  await db
+    .update(schema.preparedSegments)
+    .set({ queueSlot: 0 })
+    .where(
+      and(
+        eq(schema.preparedSegments.deviceId, deviceId),
+        eq(schema.preparedSegments.queueSlot, 1),
+      ),
+    )
+    .catch(() => undefined);
+}
+
 // 선곡 기준이 바뀌거나 기록을 지우면 준비분을 전부 폐기한다.
 // 진행 중인 옛 기준 생성도 완성 시 보관되지 않게 함께 끊는다
 // (완성 핸들러가 자기 항목이 아직 등록돼 있을 때만 저장한다).
@@ -3927,6 +4024,10 @@ async function makeSegment(
     // 신청곡 공식 음원을 끝내 못 찾아 접수곡을 접은 뒤, 같은
     // 호출에서 일반 선곡으로 이어갈 때만 쓴다.
     skipPendingRequest?: boolean;
+    // 큐 칸별 신청곡 지정(v80). undefined면 대기열 첫 곡,
+    // null이면 신청곡 없음, id면 그 접수곡만 이번 구간으로 쓴다.
+    // 다다음 칸은 두 번째 접수곡을 받아 앞 칸 신청곡과 겹치지 않는다.
+    pendingRequestId?: number | null;
   },
 ): Promise<{
   segment: z.infer<typeof segmentSchema>;
@@ -3940,7 +4041,13 @@ async function makeSegment(
   // 지금 곡을 끊지 않고 다음 멘트에서 이어지는 것이 접수 약속이다.
   const pendingRequest = args.skipPendingRequest
     ? null
-    : ((await loadPendingRequests(ctx, args.deviceId))[0] ?? null);
+    : args.pendingRequestId !== undefined
+      ? args.pendingRequestId === null
+        ? null
+        : ((await loadPendingRequests(ctx, args.deviceId)).find(
+            (row) => row.id === args.pendingRequestId,
+          ) ?? null)
+      : ((await loadPendingRequests(ctx, args.deviceId))[0] ?? null);
   let segType: string = pendingRequest
     ? "request"
     : chooseSegmentType(rc, corner.label);
@@ -5596,6 +5703,9 @@ export const Actions = {
       // prefetch와 달리 전곡 다운로드를 기다리지는 않는다.
       deferRecord: z.boolean().default(false),
       intent: z.enum(["start", "next", "advance"]).default("next"),
+      // 준비 큐 칸(v80): 0=다음, 1=다다음. 칸마다 캐시·DB
+      // 보관분이 따로 있고, 앞 칸 재생 확정 시 뒤 칸이 승격된다.
+      queueSlot: z.number().int().min(0).max(1).default(0),
       voice: voiceEnum.optional(),
       genre: genreEnum.default("mix"),
       mentLength: mentLengthEnum.default("normal"),
@@ -5622,22 +5732,80 @@ export const Actions = {
       }).catch(() => undefined);
       // PD 접수 신청곡이 대기 중이면 그 곡 구간만 준비분으로
       // 인정한다. 접수 전에 만든 준비분을 돌려주면 신청곡이
-      // 한 곡 뒤로 밀린다.
-      const pendingRequest =
-        (await loadPendingRequests(ctx, args.instanceId))[0] ?? null;
+      // 한 곡 뒤로 밀린다. 큐 칸별로는 앞 칸이 첫 접수곡,
+      // 다다음 칸이 두 번째 접수곡을 맡아 같은 신청곡 구간이
+      // 두 칸에 겹치지 않는다.
+      const pendingList = await loadPendingRequests(ctx, args.instanceId);
+      // 다다음 칸이라도 앞 칸 준비분이 첫 접수곡이 아니면(접수가
+      // 준비 뒤에 들어온 경우 등) 첫 접수곡을 다다음 칸이 맡아야
+      // 신청곡이 큐 뒤로 밀려 굶지 않는다. 앞 칸이 첫 접수곡일
+      // 때만 두 번째 접수곡으로 넘어간다.
+      let pendingOffset = args.queueSlot;
+      if (args.queueSlot === 1 && pendingList[0]) {
+        const frontCache = [...preparedSegmentCache.values()].find(
+          (entry) =>
+            entry.keyArgs.deviceId === args.instanceId &&
+            entry.keyArgs.queueSlot === 0,
+        );
+        let frontSong: { title: string; artist: string } | null =
+          frontCache
+            ? {
+                title: frontCache.prepared.segment.songTitle,
+                artist: frontCache.prepared.segment.songArtist,
+              }
+            : null;
+        if (!frontSong) {
+          const dbPeek = ctx.db<typeof schema>();
+          const [frontRow] = await dbPeek
+            .select()
+            .from(schema.preparedSegments)
+            .where(
+              and(
+                eq(schema.preparedSegments.deviceId, args.instanceId),
+                eq(schema.preparedSegments.queueSlot, 0),
+              ),
+            )
+            .catch(() => []);
+          if (frontRow) {
+            try {
+              const parsed = segmentSchema.safeParse(
+                JSON.parse(frontRow.segmentJson),
+              );
+              if (parsed.success) {
+                frontSong = {
+                  title: parsed.data.songTitle,
+                  artist: parsed.data.songArtist,
+                };
+              }
+            } catch {
+              frontSong = null;
+            }
+          }
+        }
+        if (
+          frontSong &&
+          !isSameSong(frontSong, {
+            title: pendingList[0].title,
+            artist: pendingList[0].artist,
+          })
+        ) {
+          pendingOffset = 0;
+        }
+      }
+      const pendingRequest = pendingList[pendingOffset] ?? null;
       // 힌트 없는 연속 재생 구간은 완성 캐시·진행 중 생성을 공유한다.
       // 프리페치가 결과 확인 시간을 넘겨 화면에서 오류로 끝났어도
       // 완성 구간이 남아 있어, 곡 종료 뒤 재확인이 곧바로 이어진다.
-      const cacheKey = args.hint
-        ? null
-        : preparedSegmentKey({
-            deviceId: args.instanceId,
-            genre: args.genre,
-            voice: args.voice,
-            mentLength: args.mentLength,
-            topic,
-            pendingRequestId: pendingRequest?.id ?? null,
-          });
+      const keyArgs: PreparedKeyArgs = {
+        deviceId: args.instanceId,
+        queueSlot: args.queueSlot,
+        genre: args.genre,
+        voice: args.voice,
+        mentLength: args.mentLength,
+        topic,
+        pendingRequestId: pendingRequest?.id ?? null,
+      };
+      const cacheKey = args.hint ? null : preparedSegmentKey(keyArgs);
       // 이 기기의 가장 최근 채팅(청취자·PD) 시각. 준비분 생성이
       // 시작된 뒤에 채팅이 들어왔으면 그 멘트는 퀴즈 답·채팅
       // 흐름을 모른 채 나가므로, 준비분을 버리고 다시 만든다.
@@ -5717,7 +5885,11 @@ export const Actions = {
             (await alreadyRecorded(seg.segmentKey))
           ) {
             preparedSegmentCache.delete(cacheKey);
-            await deletePreparedSegmentRow(ctx, args.instanceId);
+            await deletePreparedSegmentRow(
+              ctx,
+              args.instanceId,
+              args.queueSlot,
+            );
           } else {
             const refreshed = await refreshSegmentUrls(ctx, seg);
             prepared = {
@@ -5736,6 +5908,7 @@ export const Actions = {
           const storedPrepared = await loadPreparedSegment(
             ctx,
             args.instanceId,
+            args.queueSlot,
           );
           if (storedPrepared) {
             const criteriaMatches =
@@ -5750,7 +5923,11 @@ export const Actions = {
               isStale(storedPrepared.segment, storedPrepared.contextAt) ||
               (await alreadyRecorded(storedPrepared.segment.segmentKey))
             ) {
-              await deletePreparedSegmentRow(ctx, args.instanceId);
+              await deletePreparedSegmentRow(
+                ctx,
+                args.instanceId,
+                args.queueSlot,
+              );
             } else {
               const refreshed = await refreshSegmentUrls(
                 ctx,
@@ -5785,6 +5962,7 @@ export const Actions = {
                 prepared,
                 at: Date.now(),
                 contextAt: storedPrepared.contextAt,
+                keyArgs,
               });
             }
           }
@@ -5810,29 +5988,40 @@ export const Actions = {
             deviceId: args.instanceId,
             topic,
             avoidSongs: args.avoidSongs,
+            // 이 칸이 맡은 접수곡만 쓴다(앞 칸 신청곡 중복 방지).
+            pendingRequestId: pendingRequest?.id ?? null,
             // 전곡 다운로드는 클라이언트 준비와 같은 다운로드를
             // 공유하므로 구간 반환을 오래 붙잡지 않는다.
             downloadWaitMs: args.prefetch ? 8000 : 0,
           });
           if (cacheKey) {
-            const entry = { promise: generation, contextAt };
+            const entry: SegmentGenerationEntry = {
+              promise: generation,
+              contextAt,
+              key: cacheKey,
+              keyArgs,
+            };
             segmentGenerationInFlight.set(cacheKey, entry);
             void generation
               .then((done) => {
                 // 더 새 생성이 이미 시작됐으면 옛 완성분이 캐시를
                 // 덮지 않게 한다. 기준이 바뀌어 무효화된 생성도
-                // 여기서 걸러져 보관되지 않는다.
-                if (segmentGenerationInFlight.get(cacheKey) === entry) {
-                  preparedSegmentCache.set(cacheKey, {
+                // 여기서 걸러져 보관되지 않는다. 앞 칸 소비로 이
+                // 생성이 승격됐으면 entry.key·칸이 이미 0번으로
+                // 바뀌어 있어 그 기준으로 보관한다.
+                if (segmentGenerationInFlight.get(entry.key) === entry) {
+                  preparedSegmentCache.set(entry.key, {
                     prepared: done,
                     at: Date.now(),
                     contextAt,
+                    keyArgs: entry.keyArgs,
                   });
                   // DB에도 보관해 방송 종료·앱 재시작 뒤에도 설정이
                   // 그대로면 이 멘트·곡을 바로 재사용한다.
                   void savePreparedSegment(
                     ctx,
                     args.instanceId,
+                    entry.keyArgs.queueSlot,
                     done.segment,
                     {
                       genre: args.genre,
@@ -5847,8 +6036,8 @@ export const Actions = {
               })
               .catch(() => undefined)
               .finally(() => {
-                if (segmentGenerationInFlight.get(cacheKey) === entry) {
-                  segmentGenerationInFlight.delete(cacheKey);
+                if (segmentGenerationInFlight.get(entry.key) === entry) {
+                  segmentGenerationInFlight.delete(entry.key);
                 }
               });
           }
@@ -5861,7 +6050,7 @@ export const Actions = {
         void downloadPromise.catch(() => undefined);
         return { status: "ready" as const, segment, message: null };
       }
-      await forgetPreparedSegmentDurable(ctx, segment.segmentKey);
+      await promotePreparedQueue(ctx, args.instanceId, segment.segmentKey);
       const message = await insertDj(ctx, segment, args.instanceId);
       if (!segment.songAudioBlobKey) {
         attachSongAudioLater(ctx, message.id, downloadPromise);
@@ -5884,10 +6073,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const segment = args.segment;
-      // 재생이 확정된 구간은 준비 캐시와 DB 보관분에서 지운다.
-      // 안 지우면 다음 방송 시작이 같은 멘트·곡을 다시 돌려줄
-      // 수 있다.
-      await forgetPreparedSegmentDurable(ctx, segment.segmentKey);
+      // 재생이 확정된 구간은 준비 캐시와 DB 보관분에서 지우고,
+      // 뒤 칸(다다음) 준비분을 앞 칸으로 승격한다. 안 지우면
+      // 다음 방송 시작이 같은 멘트·곡을 다시 돌려줄 수 있다.
+      await promotePreparedQueue(ctx, args.instanceId, segment.segmentKey);
       if (segment.segmentKey) {
         const db = ctx.db<typeof schema>();
         const [existing] = await db

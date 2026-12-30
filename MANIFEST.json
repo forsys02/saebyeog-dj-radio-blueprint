@@ -1,7 +1,7 @@
 {
   "name": "새벽 DJ 라디오",
-  "packageVersion": "v79",
-  "blueprintVersion": "v79",
+  "packageVersion": "v80",
+  "blueprintVersion": "v80",
   "date": "2026-12-30",
   "officialBlueprint": "https://forsys02.github.io/saebyeog-dj-radio-blueprint/",
   "repository": "https://github.com/forsys02/saebyeog-dj-radio-blueprint",
@@ -30,6 +30,26 @@
       "bytes": 497
     },
     {
+      "path": "icon.webp",
+      "sha256": "6914f5edf28fe45b91f730ca6bf29a9089f17ff5fa62657d9b41d2f269c6391d",
+      "bytes": 20182
+    },
+    {
+      "path": "package.json",
+      "sha256": "fb9c7833dbc7b0931a793baf18c5defbbf390570902cd950aca1f5dbae52d769",
+      "bytes": 951
+    },
+    {
+      "path": "space.json",
+      "sha256": "ffd0ab034bd6b77c7f58233b1fbe8d3d1327143bca971bc45852f4ccea1de41d",
+      "bytes": 305
+    },
+    {
+      "path": "tsconfig.base.json",
+      "sha256": "1000b5fb48cee172a53a1ad37c821330b3f48b227f4fc580070b393e1d80ba1f",
+      "bytes": 635
+    },
+    {
       "path": "client/build.mjs",
       "sha256": "e828666e5d505cbc481c7ddddd0d16000832fc26faf4177f3e312db2fdf1c4cc",
       "bytes": 361
@@ -40,9 +60,14 @@
       "bytes": 636
     },
     {
+      "path": "client/tsconfig.json",
+      "sha256": "d9cc6609a832013b9cdb0d81c0c997a426e20b94c93fee3fa1472916bb42c971",
+      "bytes": 430
+    },
+    {
       "path": "client/src/App.tsx",
-      "sha256": "1e967fe300be2f87b72d992ea432184cfb32a4c858c6fd0c75d11b82b5f0559a",
-      "bytes": 314301
+      "sha256": "bb138abd6bff21152ab3f13f41a4ea6eed3bf7213004c188a2f0923fa20a1f67",
+      "bytes": 320583
     },
     {
       "path": "client/src/api.ts",
@@ -63,11 +88,6 @@
       "path": "client/src/theme.css",
       "sha256": "76796cdf6513bf2c0bca56c113cc18a83329601f02093775d748df4639160e71",
       "bytes": 6569
-    },
-    {
-      "path": "client/tsconfig.json",
-      "sha256": "d9cc6609a832013b9cdb0d81c0c997a426e20b94c93fee3fa1472916bb42c971",
-      "bytes": 430
     },
     {
       "path": "drizzle/0001_initial.sql",
@@ -175,19 +195,19 @@
       "bytes": 440
     },
     {
+      "path": "drizzle/0022_prepared_segments_queue_slot.sql",
+      "sha256": "8d311bb0682261896167573e4b98e6a470e51e5166992924c29fcece9eee82b7",
+      "bytes": 857
+    },
+    {
       "path": "drizzle/meta/_journal.json",
-      "sha256": "3406b9c1314474dbcbacdc50202845453fb34c63f4453b0794e82b667e3e820e",
-      "bytes": 3151
+      "sha256": "6101c4f11f45a51d323a210e7466fcd40fe5c27b689e2ed2b6f81bd68eebe30f",
+      "bytes": 3308
     },
     {
-      "path": "icon.webp",
-      "sha256": "6914f5edf28fe45b91f730ca6bf29a9089f17ff5fa62657d9b41d2f269c6391d",
-      "bytes": 20182
-    },
-    {
-      "path": "package.json",
-      "sha256": "fb9c7833dbc7b0931a793baf18c5defbbf390570902cd950aca1f5dbae52d769",
-      "bytes": 951
+      "path": "server/tsconfig.json",
+      "sha256": "5698f6c130a85287640ab69e8ea859d49aba21266333a68494afc52e92c335a5",
+      "bytes": 343
     },
     {
       "path": "server/.generated/privileged.contract.ts",
@@ -196,8 +216,8 @@
     },
     {
       "path": "server/src/actions.ts",
-      "sha256": "5d6f771f75b2515741b4b1f1981c0a17eca5d2a5c300a54ce6acf6d986f7aec2",
-      "bytes": 286313
+      "sha256": "26e68ab13d150a9d6708811a9e9ee27ccd280b67cd92747d475bd0e51a6980b9",
+      "bytes": 293767
     },
     {
       "path": "server/src/privileged.ts",
@@ -206,23 +226,8 @@
     },
     {
       "path": "server/src/schema.ts",
-      "sha256": "2f7466dab34fbe3051d6d74e41d87257156826dd1446f5d273098eb653c1ea44",
-      "bytes": 10236
-    },
-    {
-      "path": "server/tsconfig.json",
-      "sha256": "5698f6c130a85287640ab69e8ea859d49aba21266333a68494afc52e92c335a5",
-      "bytes": 343
-    },
-    {
-      "path": "space.json",
-      "sha256": "ffd0ab034bd6b77c7f58233b1fbe8d3d1327143bca971bc45852f4ccea1de41d",
-      "bytes": 305
-    },
-    {
-      "path": "tsconfig.base.json",
-      "sha256": "1000b5fb48cee172a53a1ad37c821330b3f48b227f4fc580070b393e1d80ba1f",
-      "bytes": 635
+      "sha256": "15c61489d06ecee4a000e051294b4f709433b079b794f302308ce2a750f4eb08",
+      "bytes": 10602
     }
   ]
 }

@@ -1,4 +1,10 @@
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import {
+  integer,
+  primaryKey,
+  real,
+  sqliteTable,
+  text,
+} from "drizzle-orm/sqlite-core";
 
 export const messages = sqliteTable("messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -116,30 +122,37 @@ export const chatRequests = sqliteTable("chat_requests", {
   updatedAt: integer("updated_at").notNull(),
 });
 
-// 미리 준비해 둔 다음 멘트+곡 구간. 곡 재생 중에 프리페치가
-// 완성되면 기기별로 한 행만 보관해, 방송을 종료했다가 다시
+// 미리 준비해 둔 다음·다다음 멘트+곡 구간(v80 큐 2칸). 곡 재생
+// 중에 프리페치가 완성되면 기기별·칸(queue_slot 0=다음,
+// 1=다다음)별로 한 행씩 보관해, 방송을 종료했다가 다시
 // 시작해도(앱을 다시 열어도) 설정이 그대로면 새로 만들지 않고
-// 바로 이어 튼다. 주제·장르·목소리·멘트 길이가 바뀌거나,
-// 준비 뒤 채팅이 들어오거나, 실제로 재생되면 지운다.
-export const preparedSegments = sqliteTable("prepared_segments", {
-  deviceId: text("device_id").primaryKey(),
-  segmentKey: text("segment_key").notNull(),
-  // 구간 전체(segmentSchema 형태) JSON. 음성·전곡은 blob 키로
-  // 들고 있어 꺼낼 때 URL만 새로 발급받는다.
-  segmentJson: text("segment_json").notNull(),
-  genre: text("genre").notNull(),
-  // null이면 목소리 끄기 상태로 준비된 구간이다.
-  voice: text("voice"),
-  mentLength: text("ment_length").notNull(),
-  topic: text("topic"),
-  // PD 접수 신청곡 구간이면 그 접수 id. 접수가 바뀌면 옛
-  // 준비분을 신청곡 구간으로 착각해 쓰지 않게 대조한다.
-  pendingRequestId: integer("pending_request_id"),
-  // 생성이 시작돼 맥락을 읽은 시각(ms). 그 뒤 채팅이 들어왔으면
-  // 준비분 멘트가 그 흐름을 모르므로 낡은 것으로 본다.
-  contextAt: integer("context_at").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
+// 바로 이어 튼다. 앞 칸이 재생 확정되면 뒤 칸 행이 0번으로
+// 승격돼 FIFO 순서가 유지된다. 주제·장르·목소리·멘트 길이가
+// 바뀌거나, 준비 뒤 채팅이 들어오거나, 실제로 재생되면 지운다.
+export const preparedSegments = sqliteTable(
+  "prepared_segments",
+  {
+    deviceId: text("device_id").notNull(),
+    queueSlot: integer("queue_slot").notNull().default(0),
+    segmentKey: text("segment_key").notNull(),
+    // 구간 전체(segmentSchema 형태) JSON. 음성·전곡은 blob 키로
+    // 들고 있어 꺼낼 때 URL만 새로 발급받는다.
+    segmentJson: text("segment_json").notNull(),
+    genre: text("genre").notNull(),
+    // null이면 목소리 끄기 상태로 준비된 구간이다.
+    voice: text("voice"),
+    mentLength: text("ment_length").notNull(),
+    topic: text("topic"),
+    // PD 접수 신청곡 구간이면 그 접수 id. 접수가 바뀌면 옛
+    // 준비분을 신청곡 구간으로 착각해 쓰지 않게 대조한다.
+    pendingRequestId: integer("pending_request_id"),
+    // 생성이 시작돼 맥락을 읽은 시각(ms). 그 뒤 채팅이 들어왔으면
+    // 준비분 멘트가 그 흐름을 모르므로 낡은 것으로 본다.
+    contextAt: integer("context_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.deviceId, table.queueSlot] })],
+);
 
 // PD가 채팅에서 접수한 신청곡 대기열. 지금 곡을 끊지 않고,
 // 다음 멘트 구간이 이 순서대로 신청곡을 이어 튼다. 구간이 실제로

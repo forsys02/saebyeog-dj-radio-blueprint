@@ -7,7 +7,6 @@ import {
   type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type FormEvent,
-  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
@@ -278,7 +277,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v79";
+const APP_VERSION = "v80";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -760,7 +759,7 @@ export function App() {
     needSoundTapRef.current = v;
     setNeedSoundTapState(v);
   }, []);
-  // 다음 멘트 프리페치 상태 표시 ("준비 중" | "준비 완료" | "")
+  // 다음·다다음 멘트 프리페치 큐 상태 표시 (헤더 "다음 멘트 …" 뒤에 붙는다)
   const [nextMentState, setNextMentState] = useState("");
   // 다음곡 추천 준비 중 표시. 준비되는 동안 현재 곡은 계속 재생된다.
   const [nextPreparing, setNextPreparing] = useState(false);
@@ -821,14 +820,21 @@ export function App() {
   // 보이도록 다시 고정하는 판단에 쓴다(v44).
   const chatFocusedRef = useRef(false);
   const prevKeyboardInsetRef = useRef(0);
-  // 다음 멘트 프리페치: 곡 재생 시작과 동시에 준비를 시작해, 곡이
-  // 끝나는 시점에 멘트가 바로 이어지게 한다. 준비한 시점의 선곡
-  // 기준(주제·장르·목소리·멘트 길이)을 함께 들고 있어, 기준이
-  // 바뀌면 옛 기준으로 준비된 멘트·곡을 꺼내 쓰지 않고 폐기한다.
-  // 방송 종료만으로는 버리지 않는다. 다음 방송 시작 때 기준이
-  // 그대로면 준비된 멘트·곡을 바로 이어 튼다(서버 DB 보관분도
-  // 같은 규칙이라 앱을 다시 열어도 이어진다).
-  const prefetchedRef = useRef<PreparedEntry | null>(null);
+  // 다음 멘트 프리페치 큐 2칸(v80 세마포어 2): [0]=다음,
+  // [1]=다다음 멘트·곡 쌍. 멘트 첫 소리·곡 재생 시작과 동시에
+  // 준비를 시작해, 곡이 끝나는 시점에 멘트가 바로 이어지고
+  // 다음곡을 연달아 눌러도 다다음까지 즉시 전환된다. 생성은
+  // 한 번에 하나씩 순서대로 채운다(앞 칸 완성 뒤 뒤 칸 시작).
+  // 그래야 뒤 칸 선곡이 앞 칸 곡을 피할 수 있고, 멘트-곡 쌍의
+  // FIFO 순서가 완성 순서와 무관하게 보장된다. 앞 칸을 소비하면
+  // 뒤 칸(완성분·생성 중 모두)이 앞으로 당겨지고, 빈 뒤 칸을
+  // 다시 채운다. 준비한 시점의 선곡 기준(주제·장르·목소리·멘트
+  // 길이)을 함께 들고 있어, 기준이 바뀌면 옛 기준으로 준비된
+  // 멘트·곡을 꺼내 쓰지 않고 2칸 전부 폐기한다. 방송 종료만으로는
+  // 버리지 않는다. 다음 방송 시작 때 기준이 그대로면 준비된
+  // 멘트·곡을 바로 이어 튼다(서버 DB 보관분도 같은 규칙이라 앱을
+  // 다시 열어도 이어진다).
+  const prefetchQueueRef = useRef<(PreparedEntry | null)[]>([null, null]);
   // 채팅이 들어와 준비분을 새 맥락으로 다시 만드는 동안 남겨 두는
   // 옛 준비분. 재생성이 곡 종료 전에 끝나면 새 준비분이 이걸
   // 대체하고, 못 끝나면 곡 종료 전환을 늦추지 않게 이걸 쓴다.
@@ -843,11 +849,41 @@ export function App() {
   // PD 접수·주제 변경 세대. 구간 생성 중에 PD가 신청곡을 접수하거나
   // 주제를 바꾸면, 생성 중이던 옛 방향 구간을 버리고 다시 만든다.
   const pdSeqRef = useRef(0);
-  const prefetchPromiseRef = useRef<Promise<Segment | null> | null>(null);
+  const prefetchPromiseQueueRef = useRef<(Promise<Segment | null> | null)[]>([
+    null,
+    null,
+  ]);
   // 세대 토큰: 사용자 개입(다음곡/채팅/종료/목소리 변경 등)으로 버려진
   // 프리페치가 뒤늦게 도착해 방송에 끼어드는 것을 막는다.
   const prefetchGenRef = useRef(0);
-  const prefetchFailAtRef = useRef(0);
+  // 칸별 마지막 실패 시각. 앞 칸은 기존 8초, 뒤 칸은 8.5초
+  // 뒤에 다시 시도한다(뒤 칸 실패가 앞 칸 전환을 늦추지 않게
+  // 간격을 조금 더 둔다).
+  const prefetchFailAtRef = useRef<number[]>([0, 0]);
+  // 큐 상태로 헤더 문구를 다시 계산한다. 다음 준비 완료 뒤에는
+  // 다다음 준비 중/완료까지 보여준다.
+  const refreshNextMentState = useCallback(() => {
+    const [front, back] = prefetchQueueRef.current;
+    const [frontPromise, backPromise] = prefetchPromiseQueueRef.current;
+    if (front && back) {
+      setNextMentState("준비 완료 · 다다음 준비 완료 (다다음까지)");
+    } else if (front) {
+      setNextMentState("준비 완료 · 다다음 준비 중");
+    } else if (
+      frontPromise ||
+      backPromise ||
+      // 앞 칸 소비 직후 뒤 칸 채우기가 시작되기 전 짧은 틈에도
+      // 준비 중인 것으로 보여준다.
+      (broadcastingRef.current &&
+        (phaseRef.current === "ment" || phaseRef.current === "song"))
+    ) {
+      setNextMentState("준비 중");
+    } else {
+      setNextMentState("");
+    }
+  }, []);
+  // 앞 칸 완성 직후 뒤 칸 채우기를 깨우는 자기 참조.
+  const startPrefetchRef = useRef<((force?: boolean) => void) | null>(null);
   // v45: 곡 timeupdate(미디어 이벤트)에서 다음 구간 준비를 다시
   // 깨우는 마지막 시각. 화면 꺼짐에서는 인터벌 안전망이
   // 스로틀링되지만 timeupdate는 곡이 흐르는 한 계속 온다.
@@ -928,10 +964,13 @@ export function App() {
   // 준비해 둔(또는 준비 중인) 다음 멘트를 버린다. 진행 중인 생성은
   // 세대 토큰이 바뀌어 도착해도 방송에 쓰이지 않는다.
   const discardPrefetch = useCallback(() => {
+    // 폐기 시 큐 2칸 전부 버린다. 진행 중인 생성은 세대 토큰이
+    // 바뀌어 도착해도 방송에 쓰이지 않는다.
     prefetchGenRef.current += 1;
-    prefetchedRef.current = null;
+    prefetchQueueRef.current = [null, null];
     fallbackPrefetchRef.current = null;
-    prefetchPromiseRef.current = null;
+    prefetchPromiseQueueRef.current = [null, null];
+    prefetchFailAtRef.current = [0, 0];
     setNextMentState("");
     setBusy((prev) => (prev.startsWith("다음 멘트 준비") ? "" : prev));
   }, []);
@@ -1402,12 +1441,13 @@ export function App() {
     [preloadSongBytes],
   );
 
-  // 다음 멘트 준비 시작. v75부터 멘트 첫 소리가 나가는 순간
-  // (곡 재생 시작보다 멘트 길이만큼 일찍) 시작하고, 곡 재생
-  // 시작·1초 인터벌이 안전망으로 같은 함수를 부른다. 이미
-  // 준비됐거나 준비 중이면 아무것도 안 한다. 멘트 단계에서는
-  // 지금 구간에 곡이 있을 때만 다음을 준비한다(곡 없는 채팅
-  // 답장 뒤 복귀 곡과 겹치지 않게).
+  // 다음·다다음 멘트 준비 시작(v80 큐 2칸). v75부터 멘트 첫
+  // 소리가 나가는 순간(곡 재생 시작보다 멘트 길이만큼 일찍)
+  // 시작하고, 곡 재생 시작·1초 인터벌이 안전망으로 같은 함수를
+  // 부른다. 빈 칸 중 가장 앞 칸 하나만 채우고, 생성은 한 번에
+  // 하나만 돈다(앞 칸 완성 뒤 뒤 칸). 멘트 단계에서는 지금
+  // 구간에 곡이 있을 때만 다음을 준비한다(곡 없는 채팅 답장 뒤
+  // 복귀 곡과 겹치지 않게).
   const startPrefetch = useCallback(
     (force = false) => {
       if (!broadcastingRef.current) return;
@@ -1426,8 +1466,21 @@ export function App() {
         void ensureCriteria();
         return;
       }
-      if (prefetchedRef.current || prefetchPromiseRef.current) return;
-      if (!force && Date.now() - prefetchFailAtRef.current < 8000) return;
+      // 생성 중이면 겹치지 않는다. 완성 핸들러가 뒤 칸 채우기를
+      // 다시 깨운다.
+      if (prefetchPromiseQueueRef.current.some(Boolean)) return;
+      const slot = prefetchQueueRef.current[0] ? 1 : 0;
+      if (prefetchQueueRef.current[slot]) return;
+      // 실패 쿨다운: 앞 칸 8초(강제 호출은 우회), 뒤 칸 8.5초
+      // (강제 호출도 우회하지 않는다. 뒤 칸 재시도는 안전망이
+      // 8.5초 뒤에 맡는다).
+      const cooldownMs = slot === 1 ? 8500 : 8000;
+      if (
+        Date.now() - (prefetchFailAtRef.current[slot] ?? 0) < cooldownMs &&
+        !(force && slot === 0)
+      ) {
+        return;
+      }
       const gen = prefetchGenRef.current;
       const criteriaAtStart: PreparedCriteria = {
         topic: liveRef.current.topic,
@@ -1435,13 +1488,23 @@ export function App() {
         voiceChoice: liveRef.current.voiceChoice,
         mentLength: liveRef.current.mentLength,
       };
-      setNextMentState("준비 중");
       let promise!: Promise<Segment | null>;
       promise = (async (): Promise<Segment | null> => {
+        // 이 생성이 지금 큐 몇 번 칸에 속하는지. 앞 칸 소비로
+        // 뒤 칸 생성이 앞으로 당겨지면 칸 번호도 따라간다.
+        const mySlot = () =>
+          prefetchPromiseQueueRef.current.indexOf(promise);
         try {
           const avoid: string[] = [];
           const cur = currentSongRef.current;
           if (cur?.title) avoid.push(`${cur.artist} - ${cur.title}`);
+          // 뒤 칸 선곡은 앞 칸 곡과 겹치지 않게 앞 칸 곡도 피한다.
+          const frontEntry = prefetchQueueRef.current[0];
+          if (slot === 1 && frontEntry?.segment.songTitle) {
+            avoid.push(
+              `${frontEntry.segment.songArtist} - ${frontEntry.segment.songTitle}`,
+            );
+          }
           const result = await api.nextSegment({
             instanceId: instanceIdRef.current,
             label: deviceLabelRef.current,
@@ -1449,6 +1512,9 @@ export function App() {
             hour: new Date().getHours(),
             prefetch: true,
             intent: "advance",
+            // 서버 보관 칸도 위치와 같은 0/1. 앞 칸이 재생 확정되면
+            // 서버가 뒤 칸 보관분을 0번으로 승격한다.
+            queueSlot: slot,
             voice:
               criteriaAtStart.voiceChoice === "off"
                 ? undefined
@@ -1477,26 +1543,32 @@ export function App() {
               mentLength: liveRef.current.mentLength,
             })
           ) {
-            setNextMentState("");
             return null;
           }
-          // 곡 종료 전환이 같은 구간을 이미 실행 중이면 다음
-          // 준비분으로 다시 잡지 않는다(같은 멘트·곡 반복 방지).
-          if (
-            segment.segmentKey &&
-            segment.segmentKey === currentSegmentRef.current?.segmentKey
-          ) {
-            setNextMentState("");
+          // 지금 재생 중인 구간이나 다른 칸 준비분과 같은 구간이면
+          // 다시 잡지 않는다(같은 멘트·곡 반복 방지). 서버 보관분
+          // 승격이 늦어 같은 구간이 돌아온 경우라, 쿨다운 뒤
+          // 안전망이 다시 시도한다.
+          const duplicate =
+            !!segment.segmentKey &&
+            (segment.segmentKey === currentSegmentRef.current?.segmentKey ||
+              prefetchQueueRef.current.some(
+                (entry) => entry?.segment.segmentKey === segment.segmentKey,
+              ));
+          if (duplicate) {
+            const at = mySlot();
+            if (at >= 0) prefetchFailAtRef.current[at] = Date.now();
             return null;
           }
-          prefetchedRef.current = {
+          const at = mySlot();
+          if (at < 0 || prefetchQueueRef.current[at]) return null;
+          prefetchQueueRef.current[at] = {
             segment,
             criteria: criteriaAtStart,
             preparedAt: Date.now(),
           };
           // 새 맥락 준비분이 완성됐으니 옛 폴백은 버린다.
           fallbackPrefetchRef.current = null;
-          setNextMentState("준비 완료");
           if (segment.audioUrl) preloadMentAudio(segment.audioUrl, segment.audioBlobKey);
           // 전체 음성이 아직이면 청크를 곡 재생 중에 미리 합성·
           // 디코딩해 둔다(v75). 곡 종료 시 첫 청크가 바로 나간다.
@@ -1510,20 +1582,37 @@ export function App() {
           return segment;
         } catch {
           if (gen === prefetchGenRef.current) {
-            prefetchFailAtRef.current = Date.now();
-            setNextMentState("");
+            const at = mySlot();
+            if (at >= 0) prefetchFailAtRef.current[at] = Date.now();
           }
           return null;
         } finally {
-          if (prefetchPromiseRef.current === promise) {
-            prefetchPromiseRef.current = null;
+          const at = mySlot();
+          if (at >= 0) prefetchPromiseQueueRef.current[at] = null;
+          refreshNextMentState();
+          // 앞 칸이 완성됐으면 뒤 칸 채우기를 곧바로 이어간다.
+          // 실패 쿨다운은 startPrefetch가 스스로 지킨다.
+          if (
+            gen === prefetchGenRef.current &&
+            broadcastingRef.current &&
+            prefetchQueueRef.current.some((entry) => !entry)
+          ) {
+            window.setTimeout(() => startPrefetchRef.current?.(), 0);
           }
         }
       })();
-      prefetchPromiseRef.current = promise;
+      prefetchPromiseQueueRef.current[slot] = promise;
+      refreshNextMentState();
     },
-    [ensureCriteria, preloadMentAudio, prepareMentChunks, prepareSongAudio],
+    [
+      ensureCriteria,
+      preloadMentAudio,
+      prepareMentChunks,
+      prepareSongAudio,
+      refreshNextMentState,
+    ],
   );
+  startPrefetchRef.current = startPrefetch;
 
   // 페이지 열 때 전곡을 미리 호출해 둔다. 마지막 곡과 저장한 곡은
   // 재생 버튼을 누르는 순간에야 다운로드를 시작하면 준비가 안 돼
@@ -3036,26 +3125,36 @@ export function App() {
             remaining <= 60 &&
             Date.now() - lastBgKickAtRef.current >= 15000
           ) {
-            const ready = prefetchedRef.current;
-            if (!ready && !prefetchPromiseRef.current) {
+            const readyEntries = prefetchQueueRef.current.filter(
+              (entry): entry is PreparedEntry => !!entry,
+            );
+            if (
+              readyEntries.length === 0 &&
+              !prefetchPromiseQueueRef.current.some(Boolean)
+            ) {
               lastBgKickAtRef.current = Date.now();
               startPrefetch(true);
-            } else if (ready) {
+            } else if (readyEntries.length > 0) {
               lastBgKickAtRef.current = Date.now();
-              if (ready.segment.audioUrl) {
-                preloadMentAudio(
-                  ready.segment.audioUrl,
-                  ready.segment.audioBlobKey,
+              // 큐 2칸 모두 멘트 버퍼·전곡 바이트를 다시 깨운다.
+              for (const ready of readyEntries) {
+                if (ready.segment.audioUrl) {
+                  preloadMentAudio(
+                    ready.segment.audioUrl,
+                    ready.segment.audioBlobKey,
+                  );
+                } else {
+                  prepareMentChunks(ready.segment);
+                }
+                prepareSongAudio(
+                  ready.segment.videoId,
+                  ready.segment.songAudioUrl,
+                  ready.segment.altVideoIds,
+                  { retry: true },
                 );
-              } else {
-                prepareMentChunks(ready.segment);
               }
-              prepareSongAudio(
-                ready.segment.videoId,
-                ready.segment.songAudioUrl,
-                ready.segment.altVideoIds,
-                { retry: true },
-              );
+              // 앞 칸만 차 있으면 뒤 칸 채우기도 함께 깨운다.
+              if (readyEntries.length < 2) startPrefetch();
             }
           }
         }
@@ -3924,8 +4023,8 @@ export function App() {
       // 버튼(intent=next)은 새 맥락 멘트를 기다린다.
       if (
         !hint &&
-        !prefetchedRef.current &&
-        prefetchPromiseRef.current &&
+        !prefetchQueueRef.current[0] &&
+        prefetchPromiseQueueRef.current[0] &&
         !(intent === "advance" && fallbackPrefetchRef.current)
       ) {
         setBusy(
@@ -3934,7 +4033,9 @@ export function App() {
             : "DJ가 다음 곡을 고르는 중…",
         );
         await Promise.race([
-          prefetchPromiseRef.current.catch(() => null),
+          (prefetchPromiseQueueRef.current[0] ?? Promise.resolve(null)).catch(
+            () => null,
+          ),
           new Promise((resolve) => window.setTimeout(resolve, 90000)),
         ]);
         if (myFetch !== fetchSeqRef.current || !broadcastingRef.current) {
@@ -3949,7 +4050,7 @@ export function App() {
       // 채팅 맥락 재생성이 아직 안 끝났으면 자동 전환에 한해 옛
       // 준비분 폴백을 써서 전환을 늦추지 않는다.
       const readyEntry = !hint
-        ? (prefetchedRef.current ??
+        ? (prefetchQueueRef.current[0] ??
           (intent === "advance" ? fallbackPrefetchRef.current : null))
         : null;
       const externalStale =
@@ -3968,13 +4069,26 @@ export function App() {
           mentLength: liveRef.current.mentLength,
         })
       ) {
-        prefetchedRef.current = null;
+        if (readyEntry === fallbackPrefetchRef.current) {
+          // 옛 폴백을 썼으면 새 맥락 재생성이 뒤늦게 도착해 다음
+          // 준비분으로 잡히지 않게 세대를 올리고 큐를 비운다.
+          prefetchGenRef.current += 1;
+          prefetchQueueRef.current = [null, null];
+          prefetchPromiseQueueRef.current = [null, null];
+        } else {
+          // 앞 칸 소비: 뒤 칸(완성분·생성 중 모두)을 앞으로
+          // 당긴다. 생성 중이던 뒤 칸은 세대 토큰을 유지한 채
+          // 앞 칸 생성이 되어 FIFO 순서 그대로 이어진다. 빈
+          // 뒤 칸은 멘트 첫 소리·안전망이 다시 채운다.
+          prefetchQueueRef.current = [prefetchQueueRef.current[1] ?? null, null];
+          prefetchPromiseQueueRef.current = [
+            prefetchPromiseQueueRef.current[1] ?? null,
+            null,
+          ];
+          prefetchFailAtRef.current = [prefetchFailAtRef.current[1] ?? 0, 0];
+        }
         fallbackPrefetchRef.current = null;
-        // 재생성 중이던 프리페치가 뒤늦게 도착해 다음 준비분으로
-        // 잡히지 않게 세대를 올린다(그 구간은 버려진다).
-        prefetchGenRef.current += 1;
-        prefetchPromiseRef.current = null;
-        setNextMentState("");
+        refreshNextMentState();
         setBusy("");
         revealWithRetry(readyEntry.segment);
         setNotice("");
@@ -3982,9 +4096,15 @@ export function App() {
         return;
       }
       if (readyEntry) {
-        prefetchedRef.current = null;
-        fallbackPrefetchRef.current = null;
-        setNextMentState("");
+        if (readyEntry === fallbackPrefetchRef.current) {
+          // 폴백만 낡았으면 새 맥락 재생성 큐는 그대로 둔다.
+          fallbackPrefetchRef.current = null;
+        } else {
+          // 앞 칸이 낡았으면 같은 기준으로 만든 뒤 칸도 함께
+          // 폐기한다(2칸 전부).
+          discardPrefetch();
+        }
+        refreshNextMentState();
       }
       setBusy(intent === "start" ? "DJ가 방송을 여는 중…" : "DJ가 다음 곡을 고르는 중…");
       try {
@@ -4097,7 +4217,7 @@ export function App() {
         if (myFetch === fetchSeqRef.current) setBusy("");
       }
     },
-    [revealWithRetry, runSegment, serverVoice],
+    [discardPrefetch, refreshNextMentState, revealWithRetry, runSegment, serverVoice],
   );
   const fetchAndRunRef = useRef(fetchAndRun);
   fetchAndRunRef.current = fetchAndRun;
@@ -5679,14 +5799,19 @@ export function App() {
       pdSeqRef.current += 1;
       if (result.queuedSong || result.topic !== liveRef.current.topic) {
         discardPrefetch();
-      } else if (prefetchedRef.current || prefetchPromiseRef.current) {
-        if (prefetchedRef.current) {
-          fallbackPrefetchRef.current = prefetchedRef.current;
+      } else if (
+        prefetchQueueRef.current.some(Boolean) ||
+        prefetchPromiseQueueRef.current.some(Boolean)
+      ) {
+        // 앞 칸만 폴백으로 남기고 뒤 칸은 버린다. 새 맥락으로
+        // 큐 2칸을 처음부터 다시 채운다.
+        if (prefetchQueueRef.current[0]) {
+          fallbackPrefetchRef.current = prefetchQueueRef.current[0];
         }
         prefetchGenRef.current += 1;
-        prefetchedRef.current = null;
-        prefetchPromiseRef.current = null;
-        setNextMentState("");
+        prefetchQueueRef.current = [null, null];
+        prefetchPromiseQueueRef.current = [null, null];
+        refreshNextMentState();
       }
       setTopicState(result.topic);
       liveRef.current.topic = result.topic;
@@ -6847,8 +6972,6 @@ export function App() {
             >
               🌐 라디오 브라우저로 열기 (블투제어)
             </a>
-          </div>
-            )}
           </div>
 
           <p className="mt-4 text-[13px] font-bold">🎙️ DJ 목소리</p>

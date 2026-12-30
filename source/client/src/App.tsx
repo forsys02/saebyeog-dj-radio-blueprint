@@ -277,7 +277,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v80";
+const APP_VERSION = "v81";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -866,9 +866,9 @@ export function App() {
     const [front, back] = prefetchQueueRef.current;
     const [frontPromise, backPromise] = prefetchPromiseQueueRef.current;
     if (front && back) {
-      setNextMentState("준비 완료 · 다다음 준비 완료 (다다음까지)");
+      setNextMentState("준비 완료"); 
     } else if (front) {
-      setNextMentState("준비 완료 · 다다음 준비 중");
+      setNextMentState("준비 완료");
     } else if (
       frontPromise ||
       backPromise ||

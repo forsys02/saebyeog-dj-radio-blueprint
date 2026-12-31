@@ -11,8 +11,16 @@
     <script src="./src/main.tsx" type="module"></script>
   </head>
   <body>
-    <div
-      data-generated-space-root=""
-    ></div>
+    <div data-generated-space-root="">
+      <div id="boot-fallback" style="padding:24px;font-family:system-ui">새벽 DJ 라디오를 불러오는 중…</div>
+    </div>
+    <script>
+      window.setTimeout(function(){
+        var el=document.getElementById("boot-fallback");
+        if(el && !document.querySelector("[data-radio-mounted]")){
+          el.innerHTML="라디오를 불러오지 못했어요. <button onclick='location.reload()'>다시 열기</button>";
+        }
+      },8000);
+    </script>
   </body>
 </html>

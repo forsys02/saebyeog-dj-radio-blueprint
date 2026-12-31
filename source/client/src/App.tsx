@@ -23,29 +23,59 @@ type Segment = NonNullable<ApiResponse<typeof api, "nextSegment">["segment"]>;
 // 새로고침해도 같은 기기로 이어진다.
 function makeInstanceId(): string {
   try {
-    const saved = localStorage.getItem("radio-device-id");
+    const saved = storageGet("radio-device-id");
     if (saved) return saved;
     const id =
       typeof crypto !== "undefined" && "randomUUID" in crypto
         ? crypto.randomUUID()
         : `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-    localStorage.setItem("radio-device-id", id);
+    storageSet("radio-device-id", id);
     return id;
   } catch {
     return `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
   }
 }
+function storageGet(k:string){try{return localStorage.getItem(k)}catch{return null}}
+function storageSet(k:string,v:string){try{localStorage.setItem(k,v)}catch{}}
+function storageRemove(k:string){try{localStorage.removeItem(k)}catch{}}
 function deviceLabel(): string {
   return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ? "휴대폰" : "PC";
 }
 
+// v84~v86: 여자 릴리·아리아·지피코크·텐더웨이브·트랭퀼소서(분홍),
+// 남자 마일스·헬리오·빈센트(하늘색). 피콜로·멜로디는 새벽에
+// 경기할 목소리라 제거했고, 저장돼 있던 기기는 릴리로 전환된다.
 const SERVER_VOICES = [
-  { id: "lily", label: "릴리" },
-  { id: "aria", label: "아리아" },
-  { id: "melody", label: "멜로디" },
-  { id: "miles", label: "마일스" },
-  { id: "helio", label: "헬리오" },
-  { id: "vincent", label: "빈센트" },
+  { id: "lily", label: "릴리", gender: "female" },
+  { id: "aria", label: "아리아", gender: "female" },
+  { id: "zippy", label: "지피코크", gender: "female" },
+  { id: "tender", label: "텐더웨이브", gender: "female" },
+  { id: "saucer", label: "트랭퀼소서", gender: "female" },
+  { id: "miles", label: "마일스", gender: "male" },
+  { id: "helio", label: "헬리오", gender: "male" },
+  { id: "vincent", label: "빈센트", gender: "male" },
+] as const;
+const TOPIC_SUGGESTIONS = [
+  "굿모닝팝스처럼 팝송 가사로 영어 공부하며 곡 틀기",
+  "클래식 역사 알려주며 해당 곡 틀기",
+  "배철수처럼 팝송 히스토리 얘기하며 틀기",
+  "오늘의 생각할 거리 얘기하며 믹스곡 틀기",
+  "재즈 거장 한 명씩 소개하며 대표곡 틀기",
+  "영화 OST 장면 떠올리며 틀기",
+  "80·90년대 가요 추억 소환하며 틀기",
+  "비 오는 날, 새벽 드라이브처럼 날씨·시간에 맞는 곡 틀기",
+  "가사 속 시 같은 문장 읽어주며 틀기",
+  "빌보드 1위곡 연도별 히스토리 틀기",
+  "한 아티스트의 인생 따라가며 틀기",
+  "세계 여행하듯 나라별 음악 틀기",
+  "잠들기 전 잔잔한 피아노·보사노바 틀기",
+  "록 전설들의 라이브 명장면 얘기하며 틀기",
+  "한국 인디 숨은 명곡 소개하며 틀기",
+  "뮤지컬·오페라 줄거리 알려주며 틀기",
+  "샘플링 원곡과 리메이크, 커버 버전 비교하며 틀기",
+  "오늘 날짜에 태어난 뮤지션 곡 틀기",
+  "명반 한 장 통째로 해설하며 틀기",
+  "라디오 사연 읽어주며 신청곡 틀기",
 ] as const;
 type ServerVoice = (typeof SERVER_VOICES)[number]["id"];
 // 기기 음성(기계소리)은 없다. 서버 목소리만 쓰고, 실패하면
@@ -277,7 +307,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v81";
+const APP_VERSION = "v88";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -391,12 +421,13 @@ export function App() {
   // 청취자가 잡아준 방송 주제. localStorage는 첫 화면 캐시이고,
   // 실제 기준은 서버에 저장돼 앱을 다시 열어도 이어받는다.
   const [topic, setTopicState] = useState<string | null>(() =>
-    localStorage.getItem("radio-topic"),
+    storageGet("radio-topic"),
   );
   const [topicInput, setTopicInput] = useState("");
+  const [showTopicPicker, setShowTopicPicker] = useState(false);
   useEffect(() => {
-    if (topic) localStorage.setItem("radio-topic", topic);
-    else localStorage.removeItem("radio-topic");
+    if (topic) storageSet("radio-topic", topic);
+    else storageRemove("radio-topic");
   }, [topic]);
   // 저장 직후 서버 재조회가 끝나기 전에도 버튼이 즉시 바뀌게
   // 낙관적 상태를 들고 있는다. 재조회가 끝나면 걷어낸다.
@@ -745,11 +776,11 @@ export function App() {
   // 멘트/노래 볼륨. 멘트 음성이 곡보다 작게 들려 기본값을 멘트 쪽으로
   // 올려 맞추고, 멘트는 150%까지 부스트할 수 있다.
   const [mentVolume, setMentVolume] = useState(() => {
-    const saved = Number(localStorage.getItem("radio-ment-volume"));
+    const saved = Number(storageGet("radio-ment-volume"));
     return Number.isFinite(saved) && saved > 0 ? Math.min(1.5, saved) : 1.25;
   });
   const [songVolume, setSongVolume] = useState(() => {
-    const saved = Number(localStorage.getItem("radio-song-volume"));
+    const saved = Number(storageGet("radio-song-volume"));
     return Number.isFinite(saved) && saved > 0 ? Math.min(1, saved) : 0.65;
   });
   // 소리 켜기가 자동재생 정책에 막히면 플레이어 위에 탭 버튼을 띄운다.
@@ -783,18 +814,18 @@ export function App() {
   // 방송국이라 자동재생(멘트 뒤 곡 시작)과 연속재생(곡 끝나면 다음
   // 멘트+곡)은 항상 ON이다. 토글 없이 상시 동작한다.
   const [genre, setGenre] = useState<Genre>(() => {
-    const saved = localStorage.getItem("radio-genre");
+    const saved = storageGet("radio-genre");
     return GENRES.some((g) => g.id === saved) ? (saved as Genre) : "mix";
   });
   const [mentLength, setMentLength] = useState<MentLength>(() => {
-    const saved = localStorage.getItem("radio-ment-length");
+    const saved = storageGet("radio-ment-length");
     return MENT_LENGTHS.some((m) => m.id === saved) ? (saved as MentLength) : "normal";
   });
   const [layout, setLayout] = useState<LayoutChoice>(() =>
-    localStorage.getItem("radio-layout") === "mobile" ? "mobile" : "studio",
+    storageGet("radio-layout") === "mobile" ? "mobile" : "studio",
   );
   const [voiceChoice, setVoiceChoice] = useState<VoiceChoice>(() => {
-    const saved = localStorage.getItem("radio-voice-choice");
+    const saved = storageGet("radio-voice-choice");
     // 옛 저장값 "device"(기기 음성)는 버리고 기본 목소리로 간다.
     if (
       saved === "off" ||
@@ -802,7 +833,7 @@ export function App() {
     ) {
       return saved as VoiceChoice;
     }
-    return localStorage.getItem("radio-voice") === "off" ? "off" : "lily";
+    return storageGet("radio-voice") === "off" ? "off" : "lily";
   });
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -1026,11 +1057,11 @@ export function App() {
   const liveRef = useRef({ broadcasting, voiceChoice, playing, genre, mentLength, topic });
   liveRef.current = { broadcasting, voiceChoice, playing, genre, mentLength, topic };
 
-  useEffect(() => localStorage.setItem("radio-genre", genre), [genre]);
-  useEffect(() => localStorage.setItem("radio-layout", layout), [layout]);
+  useEffect(() => storageSet("radio-genre", genre), [genre]);
+  useEffect(() => storageSet("radio-layout", layout), [layout]);
   const mentLengthFirstRef = useRef(true);
   useEffect(() => {
-    localStorage.setItem("radio-ment-length", mentLength);
+    storageSet("radio-ment-length", mentLength);
     if (mentLengthFirstRef.current) {
       mentLengthFirstRef.current = false;
       return;
@@ -1040,28 +1071,16 @@ export function App() {
     cancelNextPrep();
   }, [mentLength, discardPrefetch, cancelNextPrep]);
   useEffect(() => {
-    localStorage.setItem("radio-voice-choice", voiceChoice);
+    storageSet("radio-voice-choice", voiceChoice);
     // 목소리가 바뀌면 준비해 둔 멘트 음성이 옛 목소리라 버린다.
     // 곡이 재생 중이면 인터벌 안전망이 새 목소리로 다시 준비한다.
     discardPrefetch();
     cancelNextPrep();
   }, [voiceChoice, discardPrefetch, cancelNextPrep]);
 
-  // 미리듣기 음성은 미리 받아 둔다. 클릭 즉시 재생해야 제한에 안 걸린다.
-  useEffect(() => {
-    if (voiceChoice === "off") return;
-    if (previewCacheRef.current.has(voiceChoice)) return;
-    let cancelled = false;
-    api
-      .previewVoice({ voice: voiceChoice })
-      .then(({ audioUrl }) => {
-        if (!cancelled && audioUrl) previewCacheRef.current.set(voiceChoice, audioUrl);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [voiceChoice]);
+  // v88: 미리듣기 음성은 앱을 열 때 자동으로 받지 않는다.
+  // 공유 화면 첫 렌더가 특권 액션 승인 게이트와 얽혀 까만
+  // 화면이 됐으므로, 설정을 열고 미리듣기를 누를 때만 받는다.
 
   // 재생은 기기별 독립이지만, 마지막 선곡 기준(주제·장르·목소리·
   // 멘트 길이)은 서버에 저장해 앱을 다시 열어도 이어받는다.
@@ -1074,13 +1093,13 @@ export function App() {
   // 안 그러면 저장소가 비었던 기기가 기본값(믹스·주제 없음)을
   // "기존 기기 값"으로 착각해 서버의 마지막 기준을 덮어쓴다.
   const [initialCriteriaStorage] = useState(() => ({
-    marker: localStorage.getItem("radio-criteria-synced"),
+    marker: storageGet("radio-criteria-synced"),
     hasLocal: [
       "radio-topic",
       "radio-genre",
       "radio-voice-choice",
       "radio-ment-length",
-    ].some((k) => localStorage.getItem(k) !== null),
+    ].some((k) => storageGet(k) !== null),
   }));
   const persistCriteria = useCallback(
     (patch: {
@@ -1148,7 +1167,7 @@ export function App() {
         }
         if (changed) discardPrefetch();
       }
-      localStorage.setItem("radio-criteria-synced", "1");
+      storageSet("radio-criteria-synced", "1");
     },
     [discardPrefetch, persistCriteria, initialCriteriaStorage],
   );
@@ -3070,14 +3089,14 @@ export function App() {
 
   // 볼륨 슬라이더: 저장 + 재생 중인 소리에 즉시 반영한다.
   useEffect(() => {
-    localStorage.setItem("radio-ment-volume", String(mentVolume));
+    storageSet("radio-ment-volume", String(mentVolume));
     if (mentGainRef.current) mentGainRef.current.gain.value = mentVolume;
     if (mentElRef.current) {
       mentElRef.current.volume = Math.min(1, mentVolume);
     }
   }, [mentVolume]);
   useEffect(() => {
-    localStorage.setItem("radio-song-volume", String(songVolume));
+    storageSet("radio-song-volume", String(songVolume));
     if (songAudioRef.current) songAudioRef.current.volume = songVolume;
     if (loadedIdRef.current) {
       sendCommand("setVolume", [Math.round(songVolume * 100)]);
@@ -5974,6 +5993,19 @@ export function App() {
     persistCriteria({ topic: next, genre: liveRef.current.genre });
   };
 
+  // v82/v83: 주제 팝업에서 고르면 방송 전에는 바로 시작하고,
+  // 방송 중에는 현재 곡을 끊지 않고 다음 멘트부터 반영한다.
+  const selectTopicSuggestion = (next: string) => {
+    setShowTopicPicker(false);
+    applyTopic(next);
+    if (!broadcastingRef.current) {
+      setNotice(`🎯 주제 반영 · 방송 시작해 첫 멘트부터 「${next}」`);
+      void startBroadcast();
+    } else {
+      setNotice(`🎯 주제 반영 · 다음 멘트부터 「${next}」`);
+    }
+  };
+
   const clearPlayedMutation = useMutation({
     mutationFn: () => api.clearPlayedSongs({}),
     onSuccess: () => {
@@ -6114,7 +6146,7 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
     {/* 헤더 한 줄: 제목 + 목소리·방송 종류 설정 버튼 하나.
         칩들을 팝업으로 옮겨 아래 멘트 공간을 확보한다. */}
-    <header
+    <header data-radio-mounted="1"
       className={`shrink-0 px-4 pt-2 pb-1 ${
         isStudio ? "lg:mx-auto lg:w-full lg:max-w-[1440px]" : ""
       }`}
@@ -6163,6 +6195,18 @@ export function App() {
             </button>
           </>
         )}
+        {!topic && (
+          <button
+            type="button"
+            aria-label="방송 주제 고르기"
+            aria-haspopup="dialog"
+            aria-expanded={showTopicPicker}
+            onClick={() => setShowTopicPicker(true)}
+            className="ml-auto shrink-0 rounded-full bg-[var(--warm-soft)] px-3 py-1.5 text-xs font-bold"
+          >
+            🎯 주제
+          </button>
+        )}
         <button
           type="button"
           aria-label="방송 설정 열기"
@@ -6175,7 +6219,7 @@ export function App() {
             }
             openSettings();
           }}
-          className="ml-auto shrink-0 rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-bold"
+          className={`${topic ? "ml-auto " : ""}shrink-0 rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-bold`}
         >
           ⚙️ 설정
         </button>
@@ -6437,6 +6481,8 @@ export function App() {
             채팅에 글을 쓰면 PD가 읽고 답해요.
             <br />
             신청곡·주제를 말하면 방송이 바로 시작돼요.
+            <br />
+            원하는 주제를 직접 말해도 되고, 잡답도 돼요.
           </p>
         </div>
       ) : (
@@ -6903,7 +6949,7 @@ export function App() {
           onBlur={() => {
             chatFocusedRef.current = false;
           }}
-          placeholder="PD에게 신청곡·주제·그냥 말을 걸어보세요"
+          placeholder="원하는 주제·신청곡, 잡답도 돼요"
           {...FIELDS.sendChat.text}
           className="min-w-0 flex-1 rounded-full bg-[var(--surface)] px-3.5 py-2 text-sm shadow-sm outline-none placeholder:text-[var(--dim)]"
         />
@@ -6917,6 +6963,23 @@ export function App() {
         </button>
       </div>
     </form>
+  );
+
+  const topicPickerEl = showTopicPicker && (
+    <div className="fixed inset-0 z-50 flex items-end justify-center px-2 pb-2 sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label="방송 주제 고르기">
+      <button type="button" aria-label="주제 팝업 닫기" className="absolute inset-0 bg-black/40" onClick={() => setShowTopicPicker(false)} />
+      <div className="relative max-h-[82dvh] w-full max-w-[560px] overflow-y-auto rounded-3xl bg-[var(--surface)] p-4 shadow-xl">
+        <p className="text-[15px] font-bold">🎯 방송 주제 고르기</p>
+        <div className="mt-3 grid gap-1.5">
+          {TOPIC_SUGGESTIONS.map((s, i) => (
+            <button key={s} type="button" onClick={() => selectTopicSuggestion(s)} className="rounded-2xl bg-[var(--surface-alt)] px-3 py-2.5 text-left text-[13px] font-medium">
+              {i + 1}. {s}
+            </button>
+          ))}
+        </div>
+        <p className="mt-3 text-[11px] leading-relaxed text-[var(--dim)]">원하는 주제를 채팅에 직접 말해도 되고, 신청곡·잡답도 돼요.</p>
+      </div>
+    </div>
   );
 
   const settingsEl = (
@@ -6985,8 +7048,12 @@ export function App() {
                 onClick={() => selectVoice(v.id)}
                 className={`rounded-full px-2 py-2 text-[13px] font-medium ${
                   voiceChoice === v.id
-                    ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                    : "bg-[var(--surface-alt)] text-[var(--dim)]"
+                    ? v.gender === "female"
+                      ? "bg-pink-500 text-white"
+                      : "bg-sky-500 text-white"
+                    : v.gender === "female"
+                      ? "bg-pink-100 text-pink-900 dark:bg-pink-950 dark:text-pink-100"
+                      : "bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-100"
                 }`}
               >
                 {v.label}
@@ -7576,6 +7643,7 @@ export function App() {
           </main>
         </div>
       </div>
+      {topicPickerEl}
       {settingsEl}
     </div>
   );

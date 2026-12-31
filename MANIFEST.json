@@ -1,8 +1,8 @@
 {
   "name": "새벽 DJ 라디오",
-  "packageVersion": "v81",
-  "blueprintVersion": "v81",
-  "date": "2026-12-30",
+  "packageVersion": "v88",
+  "blueprintVersion": "v88",
+  "date": "2026-12-31",
   "officialBlueprint": "https://forsys02.github.io/saebyeog-dj-radio-blueprint/",
   "repository": "https://github.com/forsys02/saebyeog-dj-radio-blueprint",
   "defaults": {
@@ -56,8 +56,8 @@
     },
     {
       "path": "client/index.html",
-      "sha256": "1ed41636afc5a9efec6fe5e8522d2b44b0145ce3ded21ab8235f1987d2737064",
-      "bytes": 636
+      "sha256": "388e1b1a8023653f1be713c6243919d9277b5f28652f8ceb628f58e85196611e",
+      "bytes": 1089
     },
     {
       "path": "client/tsconfig.json",
@@ -66,8 +66,8 @@
     },
     {
       "path": "client/src/App.tsx",
-      "sha256": "b4f70638ce8015f8e1d214c87154e74bb8e855134bef44fa5df34b2425a7232d",
-      "bytes": 320515
+      "sha256": "b9c38447bd93615a3db38735f99a87eeb0efb64773e741b19daffc0231550535",
+      "bytes": 324453
     },
     {
       "path": "client/src/api.ts",
@@ -211,18 +211,18 @@
     },
     {
       "path": "server/.generated/privileged.contract.ts",
-      "sha256": "b879838c202dd6144d6a788c13a6bb991159ffd11d0f3f31ac938167d7c916d4",
-      "bytes": 968
+      "sha256": "eaaeedfb4973db5744273665f6ee64f42411ea89182b471adf3272f392aef654",
+      "bytes": 987
     },
     {
       "path": "server/src/actions.ts",
-      "sha256": "26e68ab13d150a9d6708811a9e9ee27ccd280b67cd92747d475bd0e51a6980b9",
-      "bytes": 293767
+      "sha256": "201addf6b48692da96acef61685a008fb96b2bfbf96426890bfb58d2a86d09b0",
+      "bytes": 296334
     },
     {
       "path": "server/src/privileged.ts",
-      "sha256": "7bebd24eeaddae17be34d6a5793d3c6cf0eff9a75c282801c20d213c12623e40",
-      "bytes": 7556
+      "sha256": "38b2fef53692dbb18178ba94fe7e8325c58bc5f8e80aaec0bec932a34f3f74eb",
+      "bytes": 7665
     },
     {
       "path": "server/src/schema.ts",

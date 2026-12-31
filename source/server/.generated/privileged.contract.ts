@@ -5,7 +5,7 @@ export const voiceContracts = definePrivilegedContracts({
   synthesizeVoice: {
     request: z.object({
       text: z.string().min(1).max(900),
-      voice: z.enum(["lily", "aria", "melody", "miles", "helio", "vincent"]),
+      voice: z.enum(["lily", "aria", "zippy", "tender", "saucer", "miles", "helio", "vincent"]),
     }),
     response: z.object({
       ok: z.boolean(),

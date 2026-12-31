@@ -23,7 +23,9 @@ z,
 export const VOICE_IDS = {
   lily: "avocado_v2:Lily",
   aria: "avocado_v2:MAI_01",
-  melody: "avocado_v2:melody",
+  zippy: "avocado_v2:marisol",
+  tender: "avocado_v2:vd2_r82_rep5k_2555_v068_28k_g5k",
+  saucer: "avocado_v2:qvd_01408",
   miles: "avocado_v2:miles",
   helio: "avocado_v2:MAI_03",
   vincent: "avocado_v2:vincent",
@@ -33,7 +35,7 @@ export const voiceContracts = definePrivilegedContracts({
   synthesizeVoice: {
     request: z.object({
       text: z.string().min(1).max(900),
-      voice: z.enum(["lily", "aria", "melody", "miles", "helio", "vincent"]),
+      voice: z.enum(["lily", "aria", "zippy", "tender", "saucer", "miles", "helio", "vincent"]),
     }),
     response: z.object({
       ok: z.boolean(),

@@ -3,7 +3,19 @@ import { and, asc, desc, eq, gt, isNull, lte, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
 import { voiceContracts } from "@space/privileged";
 
-const voiceEnum = z.enum(["lily", "aria", "melody", "miles", "helio", "vincent"]);
+const voiceEnum = z.enum(["lily", "aria", "zippy", "tender", "saucer", "miles", "helio", "vincent"]);
+// v87 공유 보안: 주인 판정은 SDK가 주는 viewer 정보가 있을 때만
+// 제한한다. 복제본 주인은 그대로 쓰고, use 공유자는 주인 전용
+// 기록·삭제·취향 변경을 할 수 없다.
+function isOwner(ctx: Ctx): boolean {
+  const c = ctx as unknown as { viewer?: { isOwner?: boolean; role?: string }; isOwner?: boolean; role?: string };
+  if (typeof c.viewer?.isOwner === "boolean") return c.viewer.isOwner;
+  if (typeof c.isOwner === "boolean") return c.isOwner;
+  if (c.viewer?.role) return c.viewer.role === "owner";
+  if (c.role) return c.role === "owner";
+  return true;
+}
+function ownerOnly(ctx: Ctx) { if (!isOwner(ctx)) throw new Error("주인만 할 수 있어요."); }
 type Voice = z.infer<typeof voiceEnum>;
 
 const genreEnum = z.enum(["mix", "kpop", "pop", "classic", "jazz", "indie", "ost"]);
@@ -5331,6 +5343,7 @@ export const Actions = {
         }),
       ),
       // 멘트 오디오 계측 요약(최근 재생 50건). 설정에 표시한다.
+      isOwner: z.boolean(),
       mentAudioStats: z.object({
         count: z.number(),
         avgFirstSoundMs: z.number().nullable(),
@@ -5340,6 +5353,15 @@ export const Actions = {
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
+      if (!isOwner(ctx)) {
+        const [setting] = await db.select().from(schema.settings);
+        return {
+          messages: [], savedSongs: [], tasteNotes: [], recentPlayed: [],
+          isOwner: false,
+          prefs: setting ? { voice: setting.voice, mentVolume: setting.mentVolume, songVolume: setting.songVolume, autoplay: setting.autoplay === null ? null : setting.autoplay === 1, pin: setting.pin === null ? null : setting.pin === 1, genre: setting.genre, mentLength: setting.mentLength, layout: setting.layout, topic: setting.topic } : null,
+          mentAudioStats: { count: 0, avgFirstSoundMs: null, avgMaxGapMs: null, failureRate: null },
+        };
+      }
       const rows = await db
         .select()
         .from(schema.messages)
@@ -5382,6 +5404,7 @@ export const Actions = {
           note: t.note,
           source: t.source,
         })),
+        isOwner: true,
         recentPlayed: (await loadRecentPlayed(ctx)).map((s) => ({
           id: s.id,
           title: s.title,
@@ -5647,6 +5670,9 @@ export const Actions = {
           .select()
           .from(schema.messages)
           .where(eq(schema.messages.id, args.messageId));
+        if (row && (row.text !== args.text || (row.voice && row.voice !== args.voice))) {
+          return { audioUrl: null, error: "기록 본문·목소리와 맞지 않아요.", chunkCount: 0, firstChunkMs: null, totalMs: 0, cacheHit: false };
+        }
         if (row?.audioBlobKey) {
           return {
             audioUrl: await ctx.blobs.getUrl(row.audioBlobKey),
@@ -6073,6 +6099,14 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const segment = args.segment;
+      // v87: 서버가 준비한 구간과 segmentKey가 대조될 때만 기록한다.
+      if (!segment.segmentKey) throw new Error("준비되지 않은 구간이에요.");
+      {
+        const db0 = ctx.db<typeof schema>();
+        const [prep] = await db0.select().from(schema.preparedSegments).where(eq(schema.preparedSegments.segmentKey, segment.segmentKey));
+        const [done] = await db0.select().from(schema.messages).where(eq(schema.messages.segmentKey, segment.segmentKey));
+        if (!prep && !done) throw new Error("준비되지 않은 구간이에요.");
+      }
       // 재생이 확정된 구간은 준비 캐시와 DB 보관분에서 지우고,
       // 뒤 칸(다다음) 준비분을 앞 칸으로 승격한다. 안 지우면
       // 다음 방송 시작이 같은 멘트·곡을 다시 돌려줄 수 있다.
@@ -6741,6 +6775,8 @@ export const Actions = {
     request: z.object({ note: z.string().trim().min(1).max(120) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      ownerOnly(ctx);
+      if (/ignore|system|prompt|지시|명령|프롬프트|시스템/i.test(args.note)) throw new Error("취향 메모로 저장할 수 없어요.");
       const db = ctx.db<typeof schema>();
       await db.insert(schema.tasteNotes).values({ note: args.note, source: "manual" });
       ctx.invalidateQueries();
@@ -6753,6 +6789,7 @@ export const Actions = {
     request: z.object({ id: z.number().int() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      ownerOnly(ctx);
       const db = ctx.db<typeof schema>();
       await db.delete(schema.tasteNotes).where(eq(schema.tasteNotes.id, args.id));
       ctx.invalidateQueries();
@@ -6770,6 +6807,7 @@ export const Actions = {
     }),
     response: z.object({ saved: z.boolean() }),
     async handler(ctx, args) {
+      ownerOnly(ctx);
       const db = ctx.db<typeof schema>();
       const all = await db.select().from(schema.savedSongs);
       const existing = all.filter((row) => isSameSavedSong(args, row));
@@ -6821,6 +6859,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx) {
+      ownerOnly(ctx);
       const db = ctx.db<typeof schema>();
       await db.delete(schema.playedSongs);
       ctx.invalidateQueries();
@@ -6834,6 +6873,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx) {
+      ownerOnly(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.messages);
       for (const r of rows) {

@@ -16,6 +16,14 @@ function isOwner(ctx: Ctx): boolean {
   return true;
 }
 function ownerOnly(ctx: Ctx) { if (!isOwner(ctx)) throw new Error("주인만 할 수 있어요."); }
+// v89: 저장한 곡은 주인 또는 use/edit 공유자가 같은 목록에
+// 저장/빼기 할 수 있다. view·게스트는 목록을 볼 수 없다.
+function canSaveSongs(ctx: Ctx): boolean {
+  if (isOwner(ctx)) return true;
+  const c = ctx as unknown as { viewer?: { role?: string }; role?: string };
+  const role = c.viewer?.role ?? c.role;
+  return role === "use" || role === "edit";
+}
 type Voice = z.infer<typeof voiceEnum>;
 
 const genreEnum = z.enum(["mix", "kpop", "pop", "classic", "jazz", "indie", "ost"]);
@@ -5344,6 +5352,7 @@ export const Actions = {
       ),
       // 멘트 오디오 계측 요약(최근 재생 50건). 설정에 표시한다.
       isOwner: z.boolean(),
+      canSaveSongs: z.boolean(),
       mentAudioStats: z.object({
         count: z.number(),
         avgFirstSoundMs: z.number().nullable(),
@@ -5355,9 +5364,15 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       if (!isOwner(ctx)) {
         const [setting] = await db.select().from(schema.settings);
+        const sharedSaved = canSaveSongs(ctx)
+          ? await db.select().from(schema.savedSongs).orderBy(desc(schema.savedSongs.id))
+          : [];
         return {
-          messages: [], savedSongs: [], tasteNotes: [], recentPlayed: [],
+          messages: [],
+          savedSongs: sharedSaved.map((s) => ({ id: s.id, title: s.title, artist: s.artist, videoId: s.videoId })),
+          tasteNotes: [], recentPlayed: [],
           isOwner: false,
+          canSaveSongs: canSaveSongs(ctx),
           prefs: setting ? { voice: setting.voice, mentVolume: setting.mentVolume, songVolume: setting.songVolume, autoplay: setting.autoplay === null ? null : setting.autoplay === 1, pin: setting.pin === null ? null : setting.pin === 1, genre: setting.genre, mentLength: setting.mentLength, layout: setting.layout, topic: setting.topic } : null,
           mentAudioStats: { count: 0, avgFirstSoundMs: null, avgMaxGapMs: null, failureRate: null },
         };
@@ -5405,6 +5420,7 @@ export const Actions = {
           source: t.source,
         })),
         isOwner: true,
+        canSaveSongs: true,
         recentPlayed: (await loadRecentPlayed(ctx)).map((s) => ({
           id: s.id,
           title: s.title,
@@ -6754,6 +6770,49 @@ export const Actions = {
     },
   }),
 
+  // v90: 정해진 주제를 누르면 PD 기록을 먼저 남긴다. 기준 저장이
+  // 실패해도 기록이 막히지 않고, 같은 clientRequestId 재시도는
+  // 중복 기록을 만들지 않는다.
+  selectTopic: defineAction({
+    description:
+      "정해진 주제를 골랐을 때 PD 반응 기록을 남기고 선곡 기준 주제를 저장한다. 같은 clientRequestId 재시도는 한 번만 기록된다.",
+    request: z.object({
+      topic: z.string().trim().min(1).max(120),
+      clientRequestId: z.string().min(1).max(80),
+      broadcasting: z.boolean(),
+      genre: genreEnum.optional(),
+      instanceId: z.string().min(1).max(80).optional(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [existing] = await db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.clientRequestId, args.clientRequestId));
+      if (!existing) {
+        try {
+          await db.insert(schema.messages).values({
+            role: "pd",
+            text: args.broadcasting
+              ? `「${args.topic}」 주제로 잡았어요. 다음 멘트부터 이 결로 이어갈게요.`
+              : `「${args.topic}」 주제로 방송을 시작해요. 첫 멘트부터 이 결로 갈게요.`,
+            segmentType: args.broadcasting ? "pd-topic" : "pd-topic-start",
+            clientRequestId: args.clientRequestId,
+            deviceId: args.instanceId ?? null,
+          });
+        } catch {
+          // 동시 재시도가 먼저 기록한 경우다.
+        }
+      }
+      await saveCriteria(ctx, { genre: args.genre, topic: args.topic }).catch(
+        () => undefined,
+      );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   saveCriteria: defineAction({
     description:
       "마지막 선곡 기준(방송 주제·장르·목소리·멘트 길이)을 서버에 저장한다. 앱을 다시 열어도 이 기준으로 이어진다.",
@@ -6807,7 +6866,7 @@ export const Actions = {
     }),
     response: z.object({ saved: z.boolean() }),
     async handler(ctx, args) {
-      ownerOnly(ctx);
+      if (!canSaveSongs(ctx)) throw new Error("저장할 수 없는 권한이에요.");
       const db = ctx.db<typeof schema>();
       const all = await db.select().from(schema.savedSongs);
       const existing = all.filter((row) => isSameSavedSong(args, row));

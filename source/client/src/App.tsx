@@ -307,7 +307,7 @@ const EMBED_ORIGIN =
 
 // 방송 버전. 설정 팝업 제목 옆에 표시되며, 기능을 고칠 때마다
 // 설계도 버전과 함께 하나씩 올린다.
-const APP_VERSION = "v88";
+const APP_VERSION = "v90";
 
 // 설정 최하단 초대 광고 바로 위 배포주소 카드. 친구가 이 주소를
 // 자기 Muse에게 주고 설치를 부탁할 수 있게 눈에 보이게 둔다.
@@ -413,6 +413,7 @@ export function App() {
   const state = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}) });
   const messages: Msg[] = state.data?.messages ?? [];
   const savedSongs = state.data?.savedSongs ?? [];
+  const canSaveSongs = state.data?.canSaveSongs ?? true;
   const tasteNotes = state.data?.tasteNotes ?? [];
   // 최근 재생한 곡(최신순 최대 50곡). 이 목록 안의 곡은 선곡에서
   // 다시 고르지 않는다. 직접 신청한 곡만 예외다.
@@ -5997,12 +5998,56 @@ export function App() {
   // 방송 중에는 현재 곡을 끊지 않고 다음 멘트부터 반영한다.
   const selectTopicSuggestion = (next: string) => {
     setShowTopicPicker(false);
+    const wasBroadcasting = broadcastingRef.current;
     applyTopic(next);
-    if (!broadcastingRef.current) {
-      setNotice(`🎯 주제 반영 · 방송 시작해 첫 멘트부터 「${next}」`);
+    // v90: 누르는 순간 PD 말풍선을 바로 띄운다. 기록 요청은 같은
+    // clientRequestId로 최대 3번 재시도해 중복 없이 한 번만 남고,
+    // 서버 기록이 도착하면 낙관적 말풍선과 교체된다.
+    const clientRequestId = `topic-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    setOptimisticChats((prev) => [
+      ...prev,
+      {
+        id: -1 - ++optimisticSeqRef.current,
+        role: "pd",
+        text: wasBroadcasting
+          ? `「${next}」 주제로 잡았어요. 다음 멘트부터 이 결로 이어갈게요.`
+          : `「${next}」 주제로 방송을 시작해요. 첫 멘트부터 이 결로 갈게요.`,
+        songTitle: null,
+        songArtist: null,
+        videoId: null,
+        videoTitle: null,
+        audioUrl: null,
+        voice: null,
+        previewUrl: null,
+        artworkUrl: null,
+        songAudioUrl: null,
+        segmentType: wasBroadcasting ? "pd-topic" : "pd-topic-start",
+        corner: null,
+        clientRequestId,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    void (async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await api.selectTopic({
+            topic: next,
+            clientRequestId,
+            broadcasting: wasBroadcasting,
+            genre: liveRef.current.genre,
+            instanceId: instanceIdRef.current,
+          });
+          break;
+        } catch {
+          if (attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 800));
+          }
+        }
+      }
+      invalidate();
+    })();
+    if (!wasBroadcasting) {
       void startBroadcast();
-    } else {
-      setNotice(`🎯 주제 반영 · 다음 멘트부터 「${next}」`);
     }
   };
 
@@ -6389,6 +6434,8 @@ export function App() {
           </label>
         </div>
 
+        {canSaveSongs && (
+        <>
         <p className="mt-5 text-[13px] font-bold">
           📂 저장한 곡{savedSongs.length > 0 ? ` ${savedSongs.length}` : ""}
         </p>
@@ -6426,6 +6473,8 @@ export function App() {
           </ul>
         )}
 
+        </>
+        )}
         <p className="mt-5 text-[13px] font-bold">🧠 청취자 취향 메모리</p>
         {tasteNotes.length === 0 ? (
           <p className="mt-2 text-[13px] leading-relaxed text-[var(--dim)]">
@@ -6643,7 +6692,7 @@ export function App() {
                           📜 가사
                         </button>
                       )}
-                      {m.songTitle && m.videoId && (
+                      {canSaveSongs && m.songTitle && m.videoId && (
                         <button
                           type="button"
                           aria-label={
@@ -7382,7 +7431,7 @@ export function App() {
             >
               {showVideo ? "🎧 소리만 듣기" : "📺 화면 보기"}
             </button>
-            {displaySong?.videoId && (
+            {canSaveSongs && displaySong?.videoId && (
               <button
                 type="button"
                 aria-label={
@@ -7403,6 +7452,7 @@ export function App() {
                 {isSavedSong(displaySong) ? "💾 저장됨" : "💾 이 노래 저장"}
               </button>
             )}
+            {canSaveSongs && (
             <button
               type="button"
               aria-label="저장한 곡 목록"
@@ -7412,8 +7462,9 @@ export function App() {
             >
               📂 저장한 곡 {savedSongs.length > 0 ? savedSongs.length : ""}
             </button>
+            )}
           </div>
-        {showSaved && (
+        {canSaveSongs && showSaved && (
           <div className="mt-2 max-h-48 overflow-y-auto overscroll-contain rounded-2xl bg-[var(--surface-alt)] px-3 py-1.5">
             {savedSongs.length === 0 ? (
               <p className="py-1 text-[13px] text-[var(--dim)]">
